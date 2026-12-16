@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -501,7 +502,7 @@ func TestAndroidBisyncDefaultWorkdirIsIndependentOfCache(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || in["workdir"] != nil {
+			if err == nil || err.Error() != "RCMAN_BISYNC_WORKDIR_UNAVAILABLE" || in["workdir"] != nil {
 				t.Fatalf("missing default workdir resolved to %v with error %v", in["workdir"], err)
 			}
 			if _, rpcErr := rc.Calls.Get("sync/bisync").Fn(context.Background(), rc.Params{}); rpcErr == nil || rpcErr.Error() != err.Error() {
@@ -563,8 +564,8 @@ func TestAndroidBisyncWithInaccessibleDefaultWorkdir(t *testing.T) {
 	ctx := context.Background()
 	call := rc.Calls.Get("sync/bisync")
 	in := rc.Params{"path1": path1, "path2": path2, "resync": true}
-	if _, err := call.Fn(ctx, in); !errors.As(err, &pathErr) {
-		t.Fatalf("sync/bisync error = %v, want a filesystem error", err)
+	if _, err := call.Fn(ctx, in); !errors.As(err, &pathErr) || !strings.HasPrefix(err.Error(), "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: ") {
+		t.Fatalf("sync/bisync error = %v, want the creation error code with a filesystem cause", err)
 	}
 	if _, err := rcSetCacheDir(ctx, rc.Params{"path": cacheDir}); err != nil {
 		t.Fatal(err)

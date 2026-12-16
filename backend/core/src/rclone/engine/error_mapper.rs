@@ -13,6 +13,10 @@ pub fn map_rclone_error(raw_error: &str) -> Option<String> {
         return None;
     }
 
+    if let Some(mapped) = map_bisync_workdir_error(trimmed) {
+        return Some(mapped);
+    }
+
     let raw_lower = trimmed.to_lowercase();
 
     // -------------------------------------------------------------------------
@@ -290,6 +294,21 @@ pub fn map_rclone_error(raw_error: &str) -> Option<String> {
     None
 }
 
+/// Maps the error codes from the Android librclone bisync wrapper, including in batch errors.
+pub(crate) fn map_bisync_workdir_error(raw_error: &str) -> Option<String> {
+    raw_error
+        .split([':', ';'])
+        .find_map(|part| match part.trim() {
+            "RCMAN_BISYNC_WORKDIR_UNAVAILABLE" => Some(crate::localized_error!(
+                "backendErrors.operations.bisyncWorkdirUnavailable"
+            )),
+            "RCMAN_BISYNC_WORKDIR_CREATE_FAILED" => Some(crate::localized_error!(
+                "backendErrors.operations.bisyncWorkdirCreateFailed"
+            )),
+            _ => None,
+        })
+}
+
 /// Maps a job execution error to a localized message, falling back to the raw error.
 #[must_use]
 pub fn map_or_wrap_job_error(raw_error: &str) -> String {
@@ -485,6 +504,26 @@ mod tests {
         assert_eq!(
             mapped,
             Some("backendErrors.job.corruptedTransfer".to_string())
+        );
+    }
+
+    #[test]
+    fn maps_android_bisync_workdir_codes_before_generic_filesystem_errors() {
+        for (error, expected) in [
+            (
+                "RCMAN_BISYNC_WORKDIR_UNAVAILABLE",
+                "backendErrors.operations.bisyncWorkdirUnavailable",
+            ),
+            (
+                "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device",
+                "backendErrors.operations.bisyncWorkdirCreateFailed",
+            ),
+        ] {
+            assert_eq!(map_or_wrap_job_error(error), expected);
+        }
+        assert_eq!(
+            map_rclone_error("RCMAN_BISYNC_WORKDIR_UNAVAILABLE.tmp"),
+            None
         );
     }
 

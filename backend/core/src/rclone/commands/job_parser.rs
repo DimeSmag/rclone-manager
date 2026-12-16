@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use crate::rclone::engine::error_mapper::map_bisync_workdir_error;
 use crate::utils::types::jobs::JobType;
 
 /// Message boundaries emitted by rclone's check/cryptcheck implementations.
@@ -215,6 +216,14 @@ pub fn resolve_job_outcome(
         if matches!(job_type, JobType::Check | JobType::CryptCheck) {
             apply_check_result(&mut outcome, output);
         }
+    }
+    if matches!(job_type, JobType::Bisync)
+        && let Some(error) = outcome
+            .error_msg
+            .as_deref()
+            .and_then(map_bisync_workdir_error)
+    {
+        outcome.error_msg = Some(error);
     }
     outcome
 }
@@ -465,6 +474,22 @@ mod tests {
         assert_eq!(
             res["missingOnDst"].as_array().unwrap(),
             &vec![serde_json::json!("file2.txt")]
+        );
+    }
+
+    #[test]
+    fn localizes_bisync_workdir_failure_from_batch_output() {
+        let status = json!({
+            "success": true,
+            "output": { "results": [{
+                "error": "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: permission denied"
+            }] }
+        });
+        let outcome = resolve_job_outcome(&status, &JobType::Bisync, &["remote:path".into()]);
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_msg.as_deref(),
+            Some("backendErrors.operations.bisyncWorkdirCreateFailed")
         );
     }
 

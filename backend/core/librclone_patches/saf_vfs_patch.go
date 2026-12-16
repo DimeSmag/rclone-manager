@@ -233,8 +233,8 @@ func rcSetCacheDir(ctx context.Context, in rc.Params) (out rc.Params, err error)
 	return rc.Params{"success": true, "cache_dir": config.GetCacheDir()}, nil
 }
 
-// fixBisyncWorkdir replaces a missing workdir or a saved default under /data/local/tmp
-// with XDG_DATA_HOME/bisync on Android and cacheDir/bisync elsewhere.
+// fixBisyncWorkdir replaces a missing workdir or a path under /data/local/tmp (treated as
+// an invalid Android system temp path) with XDG_DATA_HOME/bisync on Android and cacheDir/bisync elsewhere.
 func fixBisyncWorkdir(in rc.Params) error {
 	if !isAndroidOS {
 		if workdir, _ := in.GetString("workdir"); workdir != "" && !strings.HasPrefix(workdir, "/data/local/tmp") {
@@ -255,10 +255,10 @@ func fixBisyncWorkdir(in rc.Params) error {
 	}
 	target := bisync.DefaultWorkdir
 	if target == "" {
-		return errors.New("Android bisync requires an absolute XDG_DATA_HOME outside /data/local/tmp")
+		return errors.New("RCMAN_BISYNC_WORKDIR_UNAVAILABLE")
 	}
 	if err := os.MkdirAll(target, 0700); err != nil {
-		return fmt.Errorf("failed to create Android bisync working directory: %w", err)
+		return fmt.Errorf("RCMAN_BISYNC_WORKDIR_CREATE_FAILED: %w", err)
 	}
 	in["workdir"] = target
 	return nil
