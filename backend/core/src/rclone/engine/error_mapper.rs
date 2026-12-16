@@ -518,8 +518,12 @@ mod tests {
                 "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device",
                 "backendErrors.operations.bisyncWorkdirCreateFailed",
             ),
+            (
+                "remote:first: RCMAN_BISYNC_WORKDIR_UNAVAILABLE; remote:second: no space left on device",
+                "backendErrors.operations.bisyncWorkdirUnavailable",
+            ),
         ] {
-            assert_eq!(map_or_wrap_job_error(error), expected);
+            assert_eq!(map_or_wrap_job_error(error), expected, "{error}");
         }
         assert_eq!(
             map_rclone_error("RCMAN_BISYNC_WORKDIR_UNAVAILABLE.tmp"),

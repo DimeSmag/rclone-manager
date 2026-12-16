@@ -479,18 +479,43 @@ mod tests {
 
     #[test]
     fn localizes_bisync_workdir_failure_from_batch_output() {
+        for (error, expected) in [
+            (
+                "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: permission denied",
+                "backendErrors.operations.bisyncWorkdirCreateFailed",
+            ),
+            (
+                "RCMAN_BISYNC_WORKDIR_UNAVAILABLE",
+                "backendErrors.operations.bisyncWorkdirUnavailable",
+            ),
+        ] {
+            let status = json!({
+                "success": true,
+                "output": { "results": [{ "error": error }] }
+            });
+            let outcome = resolve_job_outcome(&status, &JobType::Bisync, &["remote:path".into()]);
+            assert!(!outcome.success);
+            assert_eq!(outcome.error_msg.as_deref(), Some(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn localizes_direct_bisync_workdir_failure_only_for_bisync() {
+        let error = "RCMAN_BISYNC_WORKDIR_UNAVAILABLE";
         let status = json!({
-            "success": true,
-            "output": { "results": [{
-                "error": "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: permission denied"
-            }] }
+            "success": false,
+            "error": error,
         });
-        let outcome = resolve_job_outcome(&status, &JobType::Bisync, &["remote:path".into()]);
+        let outcome = resolve_job_outcome(&status, &JobType::Bisync, &[]);
         assert!(!outcome.success);
         assert_eq!(
             outcome.error_msg.as_deref(),
-            Some("backendErrors.operations.bisyncWorkdirCreateFailed")
+            Some("backendErrors.operations.bisyncWorkdirUnavailable")
         );
+
+        let outcome = resolve_job_outcome(&status, &JobType::Sync, &[]);
+        assert!(!outcome.success);
+        assert_eq!(outcome.error_msg.as_deref(), Some(error));
     }
 
     #[test]

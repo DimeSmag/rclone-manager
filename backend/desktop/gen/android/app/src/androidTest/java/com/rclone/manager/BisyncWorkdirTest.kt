@@ -20,12 +20,19 @@ class BisyncWorkdirTest {
     val destination = File(fixture, "destination")
     val workdir = File(context.applicationInfo.dataDir, "bisync")
 
+    fun workdirFiles(): Set<File> {
+      if (!workdir.exists()) return emptySet()
+      return checkNotNull(workdir.listFiles { file -> file.isFile }) { "Could not list $workdir" }.toSet()
+    }
+
+    RcloneSafBridge.ensureInitialized(context)
+    val existingFiles = workdirFiles()
+
     try {
       assertTrue(source.mkdirs())
       assertTrue(destination.mkdir())
       File(source, "test.txt").writeText("bisync test")
 
-      RcloneSafBridge.ensureInitialized(context)
       val response = RcloneSafBridge.rpc(
         "sync/bisync",
         JSONObject()
@@ -36,10 +43,14 @@ class BisyncWorkdirTest {
 
       assertFalse(response.toString(), response.has("error"))
       assertEquals(workdir.absolutePath, response.getString("workDir"))
+      val newListings = (workdirFiles() - existingFiles).filter { it.extension == "lst" }
+      assertEquals("New bisync listings in $workdir: $newListings", 2, newListings.size)
       assertEquals("bisync test", File(destination, "test.txt").readText())
     } finally {
-      fixture.deleteRecursively()
-      workdir.listFiles { file -> file.name.contains(fixture.name) }?.forEach { it.delete() }
+      val fixtureRemoved = fixture.deleteRecursively()
+      val remainingFiles = (workdirFiles() - existingFiles).filterNot { it.delete() }
+      assertTrue("Could not remove test fixture $fixture", fixtureRemoved)
+      assertTrue("Could not remove bisync test files $remainingFiles", remainingFiles.isEmpty())
     }
   }
 }
