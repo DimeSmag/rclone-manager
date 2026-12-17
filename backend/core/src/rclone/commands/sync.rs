@@ -1514,6 +1514,106 @@ mod batch_tests {
     }
 
     #[tokio::test]
+    async fn background_bisync_launches_do_not_forward_resync_flags() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+        use crate::utils::types::state::RcApiEngine;
+
+        for origin in [
+            Origin::Automation,
+            Origin::Startup,
+            #[cfg(feature = "tray")]
+            Origin::Dashboard,
+        ] {
+            let mut runner = BatchBackend::new(vec![("folder", Ok(true))], true).await;
+            let directory = tempfile::tempdir().unwrap();
+            let settings: AppSettingsManager =
+                rcman::SettingsManager::builder("bisync-test", "1.0.0")
+                    .with_config_dir(directory.path())
+                    .with_schema::<AppSettings>()
+                    .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("backend").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                    )
+                    .build()
+                    .unwrap();
+            let manager = runner.app.state::<BackendManager>();
+            let backend_name = &runner.backend.name;
+            manager
+                .add(&settings, runner.backend.clone(), Default::default())
+                .await
+                .unwrap();
+            manager.switch_to(&settings, backend_name).await.unwrap();
+            let remote = json!({"bisyncConfigs": {"Daily": {
+                "app": {"autoStart": true, "cronEnabled": true, "cronExpression": "0 0 1 1 *"},
+                "rclone": {"path1": "drive:folder", "path2": "/target", "resync": true, "resyncMode": "path2"}
+            }}});
+            settings
+                .sub_settings("remotes")
+                .unwrap()
+                .set("drive", &remote)
+                .unwrap();
+            runner.app.manage(settings);
+            let remotes =
+                HashMap::from([("drive".to_owned(), serde_json::from_value(remote).unwrap())]);
+            let cache = AutomationsCache::new();
+            let loaded = cache
+                .load_from_remote_configs(&remotes, backend_name)
+                .await
+                .unwrap();
+            runner.app.manage(cache);
+
+            match origin {
+                Origin::Automation => {
+                    let error = crate::services::automation::engine::execute_automation(
+                        &loaded.added[0].id,
+                        &runner.app,
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error.contains("batch captured"));
+                }
+                Origin::Startup => {
+                    let mut engine = RcApiEngine::default();
+                    engine.mark_running();
+                    runner.app.manage(engine.phase_watch());
+                    crate::services::lifecycle::startup::autostart_profiles(
+                        runner.app.clone(),
+                        Some((runner.backend.clone(), remotes)),
+                    )
+                    .await;
+                }
+                #[cfg(feature = "tray")]
+                Origin::Dashboard => {
+                    use crate::services::tray::{action::TrayAction, actions::handle_menu_id};
+                    let action = TrayAction::StartProfile(
+                        OperationType::Bisync,
+                        "drive".into(),
+                        "Daily".into(),
+                    );
+                    handle_menu_id(&runner.app, &action.to_id());
+                }
+                _ => unreachable!(),
+            }
+
+            let requests = runner.requests().await;
+            let (endpoint, body) = &requests[1];
+            assert_eq!(endpoint, "/job/batch", "{origin:?}");
+            let input = &body["inputs"][0];
+            assert_eq!(input["_path"], "sync/bisync", "{origin:?}");
+            assert!(input.get("resync").is_none(), "{origin:?}");
+            assert!(input.get("resyncMode").is_none(), "{origin:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn bisync_batch_uses_the_request_once_and_ignores_shared_resync_flags() {
         use crate::utils::types::remotes::BisyncResyncMode;
         for mode in [None, Some(BisyncResyncMode::Path1)] {
@@ -1527,10 +1627,12 @@ mod batch_tests {
             common.backend_options = Some(HashMap::from([
                 ("--RESYNC".into(), json!(true)),
                 ("--resync-mode".into(), json!("path2")),
+                ("--path2".into(), json!("/unconfirmed-target")),
             ]));
             common.filter_options = Some(HashMap::from([
                 ("ResyncMode".into(), json!("older")),
                 ("IncludeRule".into(), json!(["*.txt"])),
+                ("--path1".into(), json!("drive:unconfirmed-source")),
             ]));
             let mut metadata = JobMetadata::new(
                 "drive",

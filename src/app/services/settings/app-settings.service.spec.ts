@@ -96,6 +96,13 @@ describe('AppSettingsService', () => {
     });
   });
 
+  it('reports an automation error returned after the settings were saved', async () => {
+    const error = 'backendErrors.automation.executionFailed';
+    apiClientMock.invoke.mockResolvedValue(error);
+    await expect(service.saveRemoteSettings('drive', {})).resolves.toBe(error);
+    expect(notificationMock.showError).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
   afterEach(() => {
     delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });

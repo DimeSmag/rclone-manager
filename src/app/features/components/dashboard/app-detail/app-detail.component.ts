@@ -121,6 +121,12 @@ import { AppSettingsService } from 'src/app/services/settings/app-settings.servi
 import { SystemHealthService } from 'src/app/services/infrastructure/maintenance/system-health.service';
 
 import { PillDirective } from '../../../../shared/directives/pill.directive';
+
+/** Quick Runs saved before the app/rclone split can still hold their options at the root. */
+function quickRunRclone(config: QuickRun['config'] | null | undefined): Record<string, unknown> {
+  return getRcloneCfg(config) ?? ((config ?? {}) as unknown as Record<string, unknown>);
+}
+
 /** Names a dry run was saved under before `dry_run`, rclone's own name; the backend renames them. */
 const LEGACY_DRY_RUN = ['dryRun', 'DryRun'] as const;
 
@@ -1040,10 +1046,9 @@ export class AppDetailComponent {
     if (!control?.profileName || control.isActive || control.isLoading) return null;
     const quickRun = this.mode() === 'quickRun' ? this.quickRun() : null;
     const remoteName = quickRun?.remoteName ?? this.selectedRemote().name;
-    const config =
-      quickRun?.config ?? this.getProfileConfigMap<ProfileConfig>('bisync')?.[control.profileName];
-    const rclone =
-      getRcloneCfg(config) ?? (quickRun?.config as Record<string, unknown> | undefined);
+    const rclone = quickRun
+      ? quickRunRclone(quickRun.config)
+      : getRcloneCfg(this.getProfileConfigMap<ProfileConfig>('bisync')?.[control.profileName]);
     const path1 = extractProfileSource(rclone);
     const path2 = extractProfileDest(rclone);
     if (typeof path1 !== 'string' || !path1.trim() || typeof path2 !== 'string' || !path2.trim()) {
@@ -1108,12 +1113,11 @@ export class AppDetailComponent {
   ): Promise<void> {
     const qr = this.quickRun();
     if (!qr) return;
-    const rclone = { ...(qr.config?.rclone ?? {}) };
-    mutator(rclone);
-    await this.quickRunService.save({
-      ...qr,
-      config: { ...qr.config, rclone },
-    });
+    const config = { ...qr.config };
+    const nested = getRcloneCfg(config);
+    if (nested) config.rclone = { ...nested };
+    mutator(quickRunRclone(config));
+    await this.quickRunService.save({ ...qr, config });
   }
 
   // --- Private Helpers ---
@@ -1148,8 +1152,8 @@ export class AppDetailComponent {
   private getDryRunState(opType: string, profile: string): boolean {
     if (this.mode() === 'quickRun') {
       const config = this.quickRun()?.config;
-      const rclone = config?.rclone;
-      if (opType === 'bisync') return bisyncDryRunOf(rclone ?? config);
+      const rclone = config && quickRunRclone(config);
+      if (opType === 'bisync') return bisyncDryRunOf(rclone);
       return dryRunOf(rclone?.['backend'] ?? rclone);
     }
     if (opType === 'bisync') {
@@ -1265,7 +1269,7 @@ export class AppDetailComponent {
     const opLabel = t(metadata.typeLabel || metadata.label);
     const isMount = type === 'mount';
 
-    const rawRclone = (config.rclone || {}) as Record<string, unknown>;
+    const rawRclone = qr ? quickRunRclone(qr.config) : (getRcloneCfg(config) ?? {});
     const opData = (rawRclone[type] as Record<string, unknown> | undefined) ?? rawRclone;
     const resolvedSource = (extractProfileSource(opData) ?? extractProfileSource(rawRclone)) as
       string | undefined;

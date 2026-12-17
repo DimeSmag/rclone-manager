@@ -379,7 +379,10 @@ impl RclonePayloadBuilder {
                 continue;
             }
             let norm_k = crate::utils::json_helpers::normalize_option_key(k);
-            if crate::utils::json_helpers::is_flat_option_key(k) {
+            if crate::utils::json_helpers::is_path_key(&norm_k) {
+                continue;
+            }
+            if crate::utils::json_helpers::is_flat_option_key(&norm_k) {
                 self.body.insert(norm_k.into_owned(), v.clone());
             } else {
                 nested_map.insert(k.clone(), v.clone());

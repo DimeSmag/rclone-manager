@@ -1210,7 +1210,9 @@ export class WizardState {
 
   acknowledgePreviewFailure(): void {
     const state = this.preview();
-    if (state.state === 'failed' && state.error) this.preview.set({ state: 'idle' });
+    if (state.state === 'failed' && state.error && !state.error.awaitingStop) {
+      this.preview.set({ state: 'idle' });
+    }
   }
 
   private previewFailure(error: unknown): PreviewState {

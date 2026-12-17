@@ -190,18 +190,20 @@ export class AppSettingsService extends TauriBaseService {
   }
 
   /**
-   * Save remote-specific settings
+   * Saves remote-specific settings and returns any error from refreshing their automations.
    */
   async saveRemoteSettings(
     remoteName: string,
     settings: Record<string, unknown>,
     backendName?: string
-  ): Promise<void> {
-    return this.invokeCommand('save_remote_settings', {
+  ): Promise<string | null> {
+    const automationError = await this.invokeCommand<string | null>('save_remote_settings', {
       remoteName,
       settings,
       backendName: backendName ?? null,
     });
+    if (automationError) this.notificationService.showError(automationError);
+    return automationError;
   }
 
   /**

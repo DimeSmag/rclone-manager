@@ -1,9 +1,10 @@
 //! Tauri commands for the Flow workspace Quick Run feature.
 use crate::context::AppHandle;
-use crate::rclone::backend::BackendError;
 use crate::rclone::backend::routing_transport::RoutingTransport;
 use crate::rclone::backend::transport::RcloneTransport;
+use crate::rclone::backend::{BackendError, BackendManager};
 use log::{info, warn};
+use serde::Serialize;
 use serde_json::json;
 use std::time::Duration;
 
@@ -37,18 +38,36 @@ pub async fn list_quick_runs(app: AppHandle) -> Result<Vec<QuickRun>, String> {
     get_all_quick_runs(&manager)
 }
 
-/// Create a new quick run record.
+/// The persisted record and any error from bringing its automations up to date.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickRunSaveResult {
+    #[serde(flatten)]
+    pub quick_run: QuickRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_error: Option<String>,
+}
+
+/// Create a new quick run record on the expected backend, if supplied.
 pub async fn create_quick_run(
     app: AppHandle,
     quick_run: QuickRunInput,
-) -> Result<QuickRun, String> {
+    backend_name: Option<String>,
+) -> Result<QuickRunSaveResult, String> {
     info!("Creating quick run: {}", quick_run.name);
+    let backend_manager = app.state::<BackendManager>();
+    let _selection = backend_manager.switch_lock.lock().await;
+    backend_manager
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     let manager = app.state::<AppSettingsManager>();
     let record = new_record(quick_run);
-
     save_quick_run(&manager, &record)?;
-    quick_run_changed(&app, &record.id).await?;
-    Ok(record)
+    let automation_error = quick_run_changed(&app, &record.id).await.err();
+    Ok(QuickRunSaveResult {
+        quick_run: record,
+        automation_error,
+    })
 }
 
 /// A new record always gets a fresh id: an id sent with a create must not overwrite an
@@ -77,7 +96,9 @@ async fn quick_run_changed(app: &AppHandle, id: &str) -> Result<(), String> {
 pub async fn update_quick_run(
     app: AppHandle,
     quick_run: QuickRunInput,
-) -> Result<QuickRun, String> {
+) -> Result<QuickRunSaveResult, String> {
+    let backend_manager = app.state::<BackendManager>();
+    let _selection = backend_manager.switch_lock.lock().await;
     let manager = app.state::<AppSettingsManager>();
     let id = quick_run
         .id
@@ -98,16 +119,28 @@ pub async fn update_quick_run(
     let existing = existing.with_current_options();
 
     save_quick_run(&manager, &existing)?;
-    quick_run_changed(&app, &existing.id).await?;
-    Ok(existing)
+    let automation_error = quick_run_changed(&app, &existing.id).await.err();
+    Ok(QuickRunSaveResult {
+        quick_run: existing,
+        automation_error,
+    })
 }
 
 /// Delete a quick run record by ID.
-pub async fn delete_quick_run(app: AppHandle, quick_run_id: String) -> Result<(), String> {
+pub async fn delete_quick_run(
+    app: AppHandle,
+    quick_run_id: String,
+    backend_name: Option<String>,
+) -> Result<Option<String>, String> {
     info!("Deleting quick run: {quick_run_id}");
+    let backend_manager = app.state::<BackendManager>();
+    let _selection = backend_manager.switch_lock.lock().await;
+    backend_manager
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     let manager = app.state::<AppSettingsManager>();
     delete_quick_run_by_id(&manager, &quick_run_id)?;
-    quick_run_changed(&app, &quick_run_id).await
+    Ok(quick_run_changed(&app, &quick_run_id).await.err())
 }
 
 /// Start execution of a quick run.
@@ -116,7 +149,7 @@ pub async fn start_quick_run(
     quick_run_id: String,
     resync: Option<BisyncResyncOptions>,
 ) -> Result<OperationExecutionResult, String> {
-    let manager = app.state::<crate::rclone::backend::BackendManager>();
+    let manager = app.state::<BackendManager>();
     if let Some(resync) = resync {
         let (backend, qr) = {
             let _selection = manager.switch_lock.lock().await;
@@ -265,7 +298,7 @@ pub async fn stop_quick_run(
     quick_run_id: String,
     job_id: Option<u64>,
 ) -> Result<(), String> {
-    let manager = app.state::<crate::rclone::backend::BackendManager>();
+    let manager = app.state::<BackendManager>();
     let mut stopped_any = false;
     // The preset can be edited or deleted after starting. Its live resources,
     // rather than today's definition or UI selection, identify what to stop.
@@ -624,9 +657,15 @@ mod tests {
         assert_eq!(first.remote_name, "drive:");
     }
 
-    #[test]
-    fn a_legacy_bisync_quick_run_is_safe_on_read_and_next_save() {
+    #[tokio::test]
+    async fn bisync_quick_run_create_and_update_persist_normalized_options() {
         let (_temp_dir, manager) = test_manager();
+        let app = AppHandle::default();
+        app.manage(manager);
+        app.manage(BackendManager::new());
+        app.manage(crate::services::automation::runtime::RuntimeTasks::default());
+        app.manage(crate::rclone::state::automations::AutomationsCache::new());
+        let manager = app.state::<AppSettingsManager>();
         let sub = manager.sub_settings(SUB_QUICK_RUNS).unwrap();
         let input = QuickRunInput {
             id: None,
@@ -641,9 +680,26 @@ mod tests {
                 "backend": {"resync": true, "fast_list": true}
             }}),
         };
-        let record = new_record(input.clone());
+        let rejected = create_quick_run(app.clone(), input.clone(), Some("NAS".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejected,
+            crate::localized_error!("backendErrors.request.failed", "error" => "Backend selection changed")
+        );
+        assert!(get_all_quick_runs(&manager).unwrap().is_empty());
+
+        // Workflow settings are missing, so the automation reload fails after the write.
+        let created = create_quick_run(app.clone(), input.clone(), Some("Local".into()))
+            .await
+            .unwrap();
+        let response = serde_json::to_value(&created).unwrap();
+        assert!(response["automationError"].is_string());
+        assert_eq!(response["id"], created.quick_run.id);
+        let record = created.quick_run;
+        assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), record);
         let legacy = QuickRun {
-            config: input.config,
+            config: input.config.clone(),
             ..record.clone()
         };
         sub.set(&record.id, &legacy).unwrap();
@@ -652,8 +708,21 @@ mod tests {
         assert_eq!(get_all_quick_runs(&manager).unwrap(), vec![record.clone()]);
         assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), legacy);
 
-        save_quick_run(&manager, &read).unwrap();
-        assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), record);
+        let updated = update_quick_run(
+            app,
+            QuickRunInput {
+                id: Some(record.id.clone()),
+                name: "Updated".into(),
+                ..input
+            },
+        )
+        .await
+        .unwrap();
+        assert!(updated.automation_error.is_some());
+        assert_eq!(updated.quick_run.id, record.id);
+        assert_eq!(updated.quick_run.name, "Updated");
+        assert_eq!(updated.quick_run.config, read.config);
+        assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), updated.quick_run);
         assert_eq!(
             read.config,
             json!({"rclone": {

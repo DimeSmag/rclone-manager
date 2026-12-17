@@ -146,6 +146,8 @@
       <app-alert-banner
         severity="warning"
         [title]="'backendErrors.operations.bisyncTargetChanged' | translate"
+        [actionLabel]="'common.back' | translate"
+        (action)="state.back()"
       />
     }
     @if (p.firstRunResync) {
@@ -172,16 +174,22 @@
 
     @let pv = state.preview();
     @if (pv.state === 'failed' && pv.error; as error) {
-      <app-alert-banner severity="warning" [title]="error.message | translate">
+      <app-alert-banner
+        severity="warning"
+        [title]="error.message | translate"
+        [description]="error.description ? (error.description | translate) : ''"
+      >
         @if (error.recover) {
           <button bannerAction matButton="outlined" type="button" (click)="state.recoverPreview()">
             <mat-icon svgIcon="refresh"></mat-icon>
             {{ 'common.retry' | translate }}
           </button>
         }
-        <button bannerAction matButton type="button" (click)="state.acknowledgePreviewFailure()">
-          {{ 'common.acknowledge' | translate }}
-        </button>
+        @if (!error.awaitingStop) {
+          <button bannerAction matButton type="button" (click)="state.acknowledgePreviewFailure()">
+            {{ 'common.acknowledge' | translate }}
+          </button>
+        }
       </app-alert-banner>
     } @else if (p.canPreview || state.previewBlocksStart()) {
       <div class="preview-card">

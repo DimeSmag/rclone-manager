@@ -19,6 +19,10 @@ import { EventListenersService } from '../infrastructure/system/event-listeners.
 import { CoalescedTask } from 'src/app/shared/utils/coalesced-task.util';
 import { findUniqueName } from '../remote/utils/unique-name.util';
 
+interface QuickRunSaveResult extends QuickRun {
+  automationError?: string;
+}
+
 /**
  * Front-end store for the Flow workspace's "Quick Run" feature.
  */
@@ -168,18 +172,23 @@ export class QuickRunService extends TauriBaseService {
    * Persist a new quick run (or update an existing one if `id` is set).
    * On success the in-memory store is updated and the editor closes.
    */
-  async save(input: QuickRunInput): Promise<QuickRun | null> {
+  async save(input: QuickRunInput, backendName?: string): Promise<QuickRunSaveResult | null> {
     this._isSaving.set(true);
     try {
       const saved = input.id
-        ? await this.invokeWithNotification<QuickRun>('update_quick_run', {
+        ? await this.invokeWithNotification<QuickRunSaveResult>('update_quick_run', {
             quickRun: { ...input, id: input.id },
           })
-        : await this.invokeWithNotification<QuickRun>('create_quick_run', { quickRun: input });
+        : await this.invokeWithNotification<QuickRunSaveResult>('create_quick_run', {
+            quickRun: input,
+            ...(backendName !== undefined ? { backendName } : {}),
+          });
 
       if (!saved) return null;
 
-      this.mergeIntoStore(saved);
+      const { automationError, ...record } = saved;
+      if (automationError) this.notificationService.showError(automationError);
+      this.mergeIntoStore(record);
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
@@ -190,9 +199,13 @@ export class QuickRunService extends TauriBaseService {
   }
 
   /** Delete a quick run by id. */
-  async remove(id: string): Promise<boolean> {
+  async remove(id: string, backendName?: string): Promise<boolean> {
     try {
-      await this.invokeWithNotification('delete_quick_run', { quickRunId: id });
+      const automationError = await this.invokeWithNotification<string | null>('delete_quick_run', {
+        quickRunId: id,
+        ...(backendName !== undefined ? { backendName } : {}),
+      });
+      if (automationError) this.notificationService.showError(automationError);
       this._quickRuns.update(list => list.filter(qr => qr.id !== id));
       if (this._selectedId() === id) this._selectedId.set(null);
       return true;

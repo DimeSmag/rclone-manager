@@ -359,7 +359,8 @@ describe('WizardService', () => {
             app: { showOnTray: false },
             rclone: expect.objectContaining({ dry_run: true, combined: true }),
           },
-        })
+        }),
+        'Local'
       );
       expect(onStarted).toHaveBeenCalledWith('exec-1');
       expect(getJobReport).toHaveBeenCalledWith(7);
@@ -369,7 +370,7 @@ describe('WizardService', () => {
         ['delete', ['gone.txt']],
         ['add', ['new.txt']],
       ]);
-      expect(remove).toHaveBeenCalledWith('tmp');
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
     });
 
     it('reports a temporary Quick Run that could not be removed', async () => {
@@ -381,7 +382,7 @@ describe('WizardService', () => {
       await expect(service.preview(input(), 'p')).rejects.toThrow(
         'modals.bisyncResync.previewCleanupFailed'
       );
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
     });
 
     it('skips starting a preview cancelled before the temporary Quick Run is saved', async () => {
@@ -394,7 +395,7 @@ describe('WizardService', () => {
 
       await expect(pending).resolves.toBeNull();
       expect(start).not.toHaveBeenCalled();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
     });
 
     it('stops and removes a preview cancelled while waiting for the job to appear', async () => {
@@ -415,7 +416,7 @@ describe('WizardService', () => {
       expect(remove).not.toHaveBeenCalled();
       finishStop(true);
       await expect(pending).resolves.toBeNull();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
     });
 
     it('reports an unconfirmed cancellation if start yields no execution after abort', async () => {
@@ -434,8 +435,38 @@ describe('WizardService', () => {
 
       await failed;
       expect(stop).not.toHaveBeenCalled();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
     });
+
+    it.each([null, { executeId: 'exec-1' }])(
+      'can retry cleanup after switching back when an aborted start has no job ID (%j)',
+      async execution => {
+        const abort = new AbortController();
+        let finishStart!: (result: typeof execution) => void;
+        save.mockResolvedValue({ id: 'tmp' });
+        start.mockReturnValue(new Promise(resolve => (finishStart = resolve)));
+        const pending = service.preview(input(), 'p', undefined, { signal: abort.signal });
+
+        await vi.waitFor(() => expect(start).toHaveBeenCalledExactlyOnceWith('tmp'));
+        activeBackend.set('NAS');
+        abort.abort();
+        finishStart(execution);
+
+        const error = await pending.catch(error => error);
+        expect(error).toMatchObject({
+          message: 'modals.bisyncResync.previewCancelFailed',
+          description: 'modals.bisyncResync.previewCleanupFailed',
+          recover: expect.any(Function),
+        });
+        await expect(error.recover()).rejects.toThrow('modals.bisyncResync.previewCleanupFailed');
+        expect(stop).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+
+        activeBackend.set('Local');
+        await error.recover();
+        expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      }
+    );
 
     it.each([true, false])(
       'stops a late start and awaits its execution (stop succeeded: %s)',
@@ -486,16 +517,16 @@ describe('WizardService', () => {
         jobs.set([job(JOB_STATUS.Failed, { lastError: 'context canceled' })]);
         finishStop(ok);
         await finished;
-        expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
         if (!ok) {
+          expect(remove).not.toHaveBeenCalled();
           const error = await pending.catch(error => error);
           await error.recover();
           expect(stop.mock.calls).toEqual([
             ['tmp', 7],
             ['tmp', 7],
           ]);
-          expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
         }
+        expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
       }
     );
 
@@ -516,7 +547,7 @@ describe('WizardService', () => {
       expect(remove).not.toHaveBeenCalled();
       activeBackend.set('Local');
       await error.recover();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
     });
 
     it('reads no report for an operation that keeps none and survives a missing one', async () => {
@@ -550,42 +581,76 @@ describe('WizardService', () => {
 
     it('removes the dry run when it fails', async () => {
       save.mockResolvedValue({ id: 'tmp' });
-      start.mockResolvedValue({ executeId: 'exec-1' });
+      start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
       jobs.set([job(JOB_STATUS.Failed, { lastError: 'denied' })]);
+      stop.mockResolvedValue(true);
       await expect(service.preview(input(), 'p')).rejects.toThrow('denied');
-      expect(remove).toHaveBeenCalledWith('tmp');
+      expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', 7);
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
     });
 
-    it('fails and removes the dry run when its job leaves the list before it stopped', async () => {
-      save.mockResolvedValue({ id: 'tmp' });
-      start.mockResolvedValue({ executeId: 'exec-1' });
-      jobs.set([job(JOB_STATUS.Running)]);
-      const pending = service.preview(input(), 'p');
-      const outcome = expect(pending).rejects.toThrow('left the list');
-      // Let it save, start and begin to watch the list before the job is seen and then lost.
-      await new Promise(resolve => setTimeout(resolve));
-      TestBed.tick();
-      await new Promise(resolve => setTimeout(resolve));
-      jobs.set([]);
-      TestBed.tick();
-      await outcome;
-      expect(remove).toHaveBeenCalledWith('tmp');
-    });
+    it.each([
+      'never appears',
+      'leaves the list',
+      'stops updating',
+      'loses backend monitoring',
+    ] as const)(
+      'recovers a preview whose job %s by confirming that the exact job stopped',
+      async loss => {
+        vi.useFakeTimers();
+        try {
+          save.mockResolvedValue({ id: 'tmp' });
+          start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+          stop
+            .mockResolvedValueOnce(false)
+            .mockResolvedValueOnce(false)
+            .mockResolvedValueOnce(true);
+          if (loss !== 'never appears') jobs.set([job(JOB_STATUS.Running)]);
 
-    it('fails and removes the dry run when its job never shows up', async () => {
-      vi.useFakeTimers();
-      try {
-        save.mockResolvedValue({ id: 'tmp' });
-        start.mockResolvedValue({ executeId: 'exec-1' });
-        jobs.set([]);
-        const outcome = expect(service.preview(input(), 'p')).rejects.toThrow();
-        await vi.advanceTimersByTimeAsync(31_000);
-        await outcome;
-        expect(remove).toHaveBeenCalledWith('tmp');
-      } finally {
-        vi.useRealTimers();
+          const pending = service.preview(input(), 'p').catch(error => error);
+          await vi.advanceTimersByTimeAsync(1);
+          TestBed.tick();
+          if (loss === 'leaves the list' || loss === 'loses backend monitoring') {
+            jobs.set(
+              loss === 'leaves the list'
+                ? []
+                : [
+                    {
+                      ...job(JOB_STATUS.Failed),
+                      error: JSON.stringify({
+                        key: 'backendErrors.job.monitoringFailed',
+                        params: { error: 'connection lost' },
+                      }),
+                    },
+                  ]
+            );
+            TestBed.tick();
+            await vi.advanceTimersByTimeAsync(1);
+            expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', 7);
+          }
+          await vi.advanceTimersByTimeAsync(31_000);
+
+          const error = await pending;
+          expect(error).toMatchObject({
+            message: 'modals.bisyncResync.previewCancelFailed',
+            awaitingStop: true,
+          });
+          expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', 7);
+          expect(remove).not.toHaveBeenCalled();
+          await expect(error.recover()).rejects.toMatchObject({ awaitingStop: true });
+          expect(remove).not.toHaveBeenCalled();
+          await error.recover();
+          expect(stop.mock.calls).toEqual([
+            ['tmp', 7],
+            ['tmp', 7],
+            ['tmp', 7],
+          ]);
+          expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+        } finally {
+          vi.useRealTimers();
+        }
       }
-    });
+    );
 
     it('gives up quietly when it cannot be saved or started', async () => {
       save.mockResolvedValue(null);
@@ -593,7 +658,7 @@ describe('WizardService', () => {
       save.mockResolvedValue({ id: 'tmp' });
       start.mockResolvedValue(null);
       expect(await service.preview(input(), 'p')).toBeNull();
-      expect(remove).toHaveBeenCalledWith('tmp');
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
     });
   });
 
@@ -641,9 +706,47 @@ describe('WizardService', () => {
 
         const result = await service.apply(bisync, plan, { resync });
 
-        expect(save).toHaveBeenCalledExactlyOnceWith(bisync);
+        expect(save).toHaveBeenCalledExactlyOnceWith(bisync, 'Local');
         expect(start).toHaveBeenCalledExactlyOnceWith('qr-1', resync);
         expect(result).toMatchObject({ quickRun, firstRunDone: status === JOB_STATUS.Completed });
+      }
+    );
+
+    it('uses the confirmed backend even if directory preparation switches backends', async () => {
+      const plan = resolvePlan('devices', {});
+      if (!plan) throw new Error('no plan');
+      createDirs.mockImplementationOnce(async () => activeBackend.set('NAS'));
+      save.mockResolvedValue(null);
+
+      await expect(service.apply(bisync, plan, { resync })).resolves.toBeNull();
+      expect(activeBackend()).toBe('NAS');
+      expect(save).toHaveBeenCalledExactlyOnceWith(bisync, 'Local');
+      expect(start).not.toHaveBeenCalled();
+    });
+
+    it.each(['quick_run', 'profile'] as const)(
+      'keeps the saved %s when refreshing automations fails after the write',
+      async destination => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        const quickRun = { ...bisync, id: 'qr-1' };
+        const automationError = 'backendErrors.automation.executionFailed';
+        save.mockResolvedValue({ ...quickRun, automationError });
+        saveRemoteSettings.mockResolvedValue(automationError);
+
+        const result = await service.apply(bisync, plan, { destination, resync });
+
+        expect(result).toEqual({
+          destination,
+          name: bisync.name,
+          ...(destination === 'quick_run' ? { quickRun } : {}),
+          execution: null,
+          firstRunDone: false,
+        });
+        expect(save).toHaveBeenCalledTimes(destination === 'quick_run' ? 1 : 0);
+        expect(saveRemoteSettings).toHaveBeenCalledTimes(destination === 'profile' ? 1 : 0);
+        expect(start).not.toHaveBeenCalled();
+        expect(startProfileBatch).not.toHaveBeenCalled();
       }
     );
 
@@ -672,10 +775,85 @@ describe('WizardService', () => {
 
         expect(await pending).toMatchObject({ quickRun: { id: 'qr-1' }, firstRunDone: false });
         expect(save).toHaveBeenCalledTimes(1);
+        expect(start).toHaveBeenCalledExactlyOnceWith('qr-1', resync);
+        expect(stop).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
       }
     });
+
+    it.each(['quick_run', 'profile'] as const)(
+      'keeps the saved %s when the first Resync stops sending updates',
+      async destination => {
+        vi.useFakeTimers();
+        try {
+          const plan = resolvePlan('devices', {});
+          if (!plan) throw new Error('no plan');
+          save.mockResolvedValue({ ...bisync, id: 'qr-1' });
+          start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+          const running = job(JOB_STATUS.Running);
+          jobs.set([
+            destination === 'profile'
+              ? { ...running, starter: { kind: 'profile', name: bisync.name } }
+              : running,
+          ]);
+          const onStarted = vi.fn();
+
+          const pending = service.apply(bisync, plan, { destination, resync, onStarted });
+          await vi.advanceTimersByTimeAsync(1);
+          TestBed.tick();
+          await vi.advanceTimersByTimeAsync(31_000);
+
+          expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1');
+          expect(await pending).toMatchObject({
+            destination,
+            name: bisync.name,
+            execution: { executeId: 'exec-1' },
+            firstRunDone: false,
+          });
+          expect(save).toHaveBeenCalledTimes(destination === 'quick_run' ? 1 : 0);
+          expect(start).toHaveBeenCalledTimes(destination === 'quick_run' ? 1 : 0);
+          expect(saveRemoteSettings).toHaveBeenCalledTimes(destination === 'profile' ? 1 : 0);
+          expect(startProfileBatch).toHaveBeenCalledTimes(destination === 'profile' ? 1 : 0);
+          expect(stop).not.toHaveBeenCalled();
+          expect(stopJob).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      }
+    );
+
+    it.each(['quick_run', 'profile'] as const)(
+      'starts a saved Copy %s even if updating automations failed',
+      async destination => {
+        const plan = resolvePlan('backup', { deleted: 'keep' });
+        if (!plan) throw new Error('no plan');
+        const automationError = 'backendErrors.automation.executionFailed';
+        save.mockResolvedValue({ ...saved({}), automationError });
+        saveRemoteSettings.mockResolvedValue(automationError);
+        start.mockResolvedValue({ executeId: 'exec-1' });
+        if (destination === 'profile') {
+          jobs.set([
+            { ...job(JOB_STATUS.Running), starter: { kind: 'profile', name: 'Drive backup' } },
+          ]);
+        }
+        const onStarted = vi.fn();
+
+        const result = await service.apply(input(), plan, { destination, onStarted });
+
+        expect(result).toMatchObject({ destination, execution: { executeId: 'exec-1' } });
+        expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1');
+        if (destination === 'quick_run') {
+          expect(start).toHaveBeenCalledExactlyOnceWith('qr-1');
+        } else {
+          expect(startProfileBatch).toHaveBeenCalledExactlyOnceWith('Copy', {
+            remoteName: 'drive',
+            profileName: 'Drive backup',
+            source: 'dashboard',
+          });
+        }
+      }
+    );
 
     it('turns on start with the system when asked', async () => {
       const plan = resolvePlan('access', {});

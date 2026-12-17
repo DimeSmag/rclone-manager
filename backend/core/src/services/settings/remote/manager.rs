@@ -22,23 +22,18 @@ fn merge_settings(existing: &Value, desired: &Value) -> Result<Value, String> {
     Ok(Value::Object(merged))
 }
 
+/// Saves the settings and returns any error from refreshing their automations.
 pub async fn save_remote_settings(
     app: AppHandle,
     remote_name: String,
     settings: Value,
     backend_name: Option<String>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let backend_manager = app.state::<crate::rclone::backend::BackendManager>();
     let _selection = backend_manager.switch_lock.lock().await;
-    let backend = backend_manager.get_active().await;
-    if backend_name
-        .as_ref()
-        .is_some_and(|expected| expected != &backend.name)
-    {
-        return Err(
-            crate::localized_error!("backendErrors.request.failed", "error" => "Backend selection changed"),
-        );
-    }
+    let backend = backend_manager
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     let stored_name = remote_name.clone();
     let existing = with_sub_settings(
         &app,
@@ -119,12 +114,17 @@ pub async fn save_remote_settings(
         }
     }
     let cache = app.state::<AutomationsCache>();
-    cache
+    let updated = cache
         .add_or_update_automation_for_remote(&backend.name, &remote_name, &parsed)
-        .await?;
+        .await;
     crate::services::bridge::emit(REMOTE_SETTINGS_CHANGED, remote_name);
-    crate::services::automation::runtime::refresh(&app).await?;
-    crate::services::automation::engine::apply_and_sync_automations(&app).await
+    let automations = async {
+        updated?;
+        crate::services::automation::runtime::refresh(&app).await?;
+        crate::services::automation::engine::apply_and_sync_automations(&app).await
+    }
+    .await;
+    Ok(automations.err())
 }
 
 pub async fn delete_remote_settings(app: AppHandle, remote_name: String) -> Result<(), String> {
@@ -531,6 +531,55 @@ mod tests {
                 false
             );
         }
+    }
+
+    #[tokio::test]
+    async fn save_returns_scheduler_error_after_persisting_the_profile() {
+        use crate::services::automation::{engine::AutomationScheduler, watcher::WatcherManager};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager = rcman::SettingsManager::builder("cron-save", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<crate::services::settings::schema::AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::new(SUB_REMOTES).with_profiles())
+            .build()
+            .unwrap();
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(crate::rclone::backend::BackendManager::new());
+        app.manage(AutomationsCache::new());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+
+        let profile = json!({
+            "app": {"cronEnabled": true, "cronExpression": "0 * * * *"},
+            "rclone": {"path1": "/a", "path2": "drive:a"}
+        });
+        let error = save_remote_settings(
+            app.clone(),
+            "drive".into(),
+            json!({"bisyncConfigs": {"Daily": profile}}),
+            Some("Local".into()),
+        )
+        .await
+        .unwrap()
+        .expect("the scheduler is not initialized");
+        assert!(
+            error.contains("backendErrors.automation.schedulerNotInitialized"),
+            "{error}"
+        );
+
+        let manager = app.state::<AppSettingsManager>();
+        let stored = manager
+            .sub_settings(SUB_REMOTES)
+            .unwrap()
+            .get_value("drive")
+            .unwrap();
+        assert_eq!(
+            stored["bisyncConfigs"]["Daily"]["rclone"],
+            profile["rclone"]
+        );
+        assert_eq!(stored["bisyncConfigs"]["Daily"]["app"]["cronEnabled"], true);
     }
 
     #[tokio::test]

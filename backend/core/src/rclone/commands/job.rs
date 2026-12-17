@@ -1461,6 +1461,13 @@ mod tests {
                     .resync
                     .is_none()
             );
+            let (_, adopted, _) = adoptable_job(&json!({
+                "id": jobid,
+                "finished": false,
+                "group": metadata.group_name(),
+            }))
+            .unwrap();
+            assert!(adopted.resync.is_none());
             cache
                 .create_job(jobid, metadata, "Local".into(), None)
                 .await;

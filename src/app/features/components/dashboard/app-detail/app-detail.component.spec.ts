@@ -220,6 +220,7 @@ describe('AppDetailComponent', () => {
   it.each([
     { action: 'confirm' },
     { action: 'quick run confirm', flags: { backend: { dry_run: true } } },
+    { action: 'quick run confirm', flat: true, flags: { DryRun: true } },
     { action: 'quick run confirm', flags: { backend: { _config: { DryRun: true } } } },
     {
       action: 'quick run confirm',
@@ -231,7 +232,7 @@ describe('AppDetailComponent', () => {
     { action: 'quick run change' },
   ])(
     'emits the captured one-time resync only after a valid confirmation ($action, $flags)',
-    ({ action, flags = { dry_run: true }, dryRun = true }) => {
+    ({ action, flags = { dry_run: true }, dryRun = true, flat = false }) => {
       const rclone = {
         path1: '/local/$(os)',
         path2: 'drive:folder',
@@ -250,7 +251,7 @@ describe('AppDetailComponent', () => {
           name: 'First',
           operationType: 'bisync',
           remoteName: 'drive',
-          config: { app: {}, rclone },
+          config: flat ? rclone : { app: {}, rclone },
         });
       }
       const closed = new Subject<BisyncResyncMode | undefined>();
@@ -264,6 +265,12 @@ describe('AppDetailComponent', () => {
       component.startJob.subscribe(event => events.push(event));
 
       fixture.detectChanges();
+      expect(component.controlConfigs()[0].pathConfig).toMatchObject({
+        source: '/local/$(os)',
+        destination: 'drive:folder',
+        hasSource: true,
+        hasDestination: true,
+      });
       expect(component.isDryRun()).toBe(dryRun);
       component.confirmResync();
       expect(dialog.open).toHaveBeenCalledTimes(1);
@@ -308,6 +315,27 @@ describe('AppDetailComponent', () => {
       expect(quickRunServiceMock.save).not.toHaveBeenCalled();
     }
   );
+
+  it('preserves the paths and preference when toggling dry run on a flat bisync Quick Run', async () => {
+    const config = { path1: '/local', path2: 'drive:folder', resyncMode: 'newer', DryRun: true };
+    const quickRun = {
+      id: 'qr-a',
+      name: 'First',
+      operationType: 'bisync',
+      remoteName: 'drive',
+      config,
+    };
+    fixture.componentRef.setInput('mode', 'quickRun');
+    fixture.componentRef.setInput('quickRun', quickRun);
+    expect(component.isDryRun()).toBe(true);
+
+    await component.toggleDryRun();
+    expect(quickRunServiceMock.save).toHaveBeenCalledExactlyOnceWith({
+      ...quickRun,
+      config: { path1: '/local', path2: 'drive:folder', resyncMode: 'newer', dry_run: false },
+    });
+    expect(config.DryRun).toBe(true);
+  });
 
   it('shows each automatic mount in Monitoring and Configuration as its assigned drive changes', () => {
     const translate = TestBed.inject(TranslateService);

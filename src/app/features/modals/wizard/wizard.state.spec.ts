@@ -3,7 +3,10 @@ import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { Observable, of } from 'rxjs';
-import { TranslateService } from '@ngx-translate/core';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
+import { MatSelectHarness } from '@angular/material/select/testing';
+import { MatIconTestingModule } from '@angular/material/icon/testing';
+import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
 import { BackendTranslationService } from 'src/app/services/i18n/backend-translation.service';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WizardState } from './wizard.state';
@@ -19,6 +22,7 @@ import { ModalService } from 'src/app/services/ui/modal.service';
 import { IconService } from 'src/app/services/ui/icon.service';
 import { NotificationService } from 'src/app/services/ui/notification.service';
 import { NavigationHistoryService } from 'src/app/services/ui/navigation-history.service';
+import { WizardReviewStepComponent } from './steps/review-step.component';
 
 const ENV: WizardEnvironment = {
   remotes: [
@@ -78,9 +82,11 @@ describe('WizardState', () => {
   /** The history entries the wizard opened: what to call when the system takes one away, and how it gives one back. */
   let layers: { close: () => void; release: ReturnType<typeof vi.fn> }[] = [];
 
-  const create = async (data: unknown = null): Promise<WizardState> => {
+  const create = async (data: unknown = null, renderReview = false): Promise<WizardState> => {
     TestBed.configureTestingModule({
+      imports: renderReview ? [WizardReviewStepComponent, MatIconTestingModule] : [],
       providers: [
+        { provide: WizardState, useFactory: (): WizardState => new WizardState() },
         {
           provide: MatDialogRef,
           useValue: { close, afterClosed: (): Observable<undefined> => of(undefined) },
@@ -126,17 +132,21 @@ describe('WizardState', () => {
             },
           },
         },
-        {
-          provide: TranslateService,
-          useValue: {
-            currentLang: (): string => 'en',
-            instant: (key: string, params?: Record<string, unknown>): string =>
-              params ? `${key}:${JSON.stringify(params)}` : key,
-          },
-        },
+        ...(renderReview
+          ? [provideTranslateService()]
+          : [
+              {
+                provide: TranslateService,
+                useValue: {
+                  currentLang: (): string => 'en',
+                  instant: (key: string, params?: Record<string, unknown>): string =>
+                    params ? `${key}:${JSON.stringify(params)}` : key,
+                },
+              },
+            ]),
       ],
     });
-    const component = TestBed.runInInjectionContext(() => new WizardState());
+    const component = TestBed.inject(WizardState);
     await component.load();
     return component;
   };
@@ -1123,6 +1133,14 @@ describe('WizardState', () => {
         await component.apply();
         expect(wizard.preview).toHaveBeenCalledTimes(1);
         expect(wizard.apply).not.toHaveBeenCalled();
+
+        component.back();
+        expect(component.step()).not.toBe('review');
+        if (component.step() === 'when') component.toReview();
+        else toReview(component);
+        expect(component.step()).toBe('review');
+        expect(component.reviewBackend()).toBe('NAS');
+        expect(component.reviewTargetChanged()).toBe(false);
       }
     }
   );
@@ -1167,7 +1185,7 @@ describe('WizardState', () => {
   );
 
   it.each([false, true])(
-    'allows an explicit reset after cancellation could not be confirmed (can retry stop: %s)',
+    'stays blocked while an identified preview may still be running (job can be checked: %s)',
     async canRetry => {
       const component = await create();
       component.chooseGoal('download');
@@ -1176,7 +1194,9 @@ describe('WizardState', () => {
       const recover = vi.fn();
       const error = new WizardPreviewError(
         'modals.bisyncResync.previewCancelFailed',
-        canRetry ? recover : undefined
+        canRetry ? recover : undefined,
+        '',
+        canRetry
       );
       recover.mockRejectedValue(error);
       let rejectPreview!: (error: Error) => void;
@@ -1195,6 +1215,15 @@ describe('WizardState', () => {
       expect(component.preview()).toEqual({ state: 'failed', error });
 
       component.acknowledgePreviewFailure();
+      if (canRetry) {
+        expect(component.previewBlocksStart()).toBe(true);
+        await component.runPreview();
+        await component.apply();
+        expect(wizard.preview).toHaveBeenCalledTimes(1);
+        expect(wizard.apply).not.toHaveBeenCalled();
+        recover.mockResolvedValue(undefined);
+        await component.recoverPreview();
+      }
       expect(component.preview()).toEqual({ state: 'idle' });
       expect(component.previewBlocksStart()).toBe(false);
       expect(wizard.apply).not.toHaveBeenCalled();
@@ -1203,6 +1232,34 @@ describe('WizardState', () => {
       expect(wizard.preview).toHaveBeenCalledTimes(2);
     }
   );
+
+  it('shows the initial Resync warning on Review and forwards the selected mode', async () => {
+    const state = await create(null, true);
+    const translate = TestBed.inject(TranslateService);
+    const warning =
+      'Resync can overwrite existing file versions and bypasses normal bisync conflict handling.';
+    translate.setTranslation('en-US', { modals: { bisyncResync: { warning } } });
+    translate.use('en-US');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+
+    const fixture = TestBed.createComponent(WizardReviewStepComponent);
+    fixture.detectChanges();
+    const review = fixture.nativeElement as HTMLElement;
+    expect(review.textContent).toContain(warning);
+    expect(wizard.apply).not.toHaveBeenCalled();
+
+    const select = await TestbedHarnessEnvironment.loader(fixture).getHarness(MatSelectHarness);
+    await select.clickOptions({ text: 'modals.bisyncResync.modes.newer' });
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operationType: 'bisync' }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({ resync: expect.objectContaining({ mode: 'newer' }) })
+    );
+  });
 
   it('passes the confirmed Review mode and paths to the first live bisync', async () => {
     const component = await create();

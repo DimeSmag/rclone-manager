@@ -252,6 +252,20 @@ describe('QuickRunService', () => {
       expect(notificationSpy.showError).toHaveBeenCalled();
     });
 
+    it('returns a saved record and reports a separate automation error', async () => {
+      const { id, ...input } = mockQuickRun;
+      const automationError = 'backendErrors.automation.executionFailed';
+      invokeSpy.mockResolvedValue({ ...mockQuickRun, automationError });
+
+      await expect(service.save(input, 'NAS')).resolves.toMatchObject({ id, automationError });
+      expect(invokeSpy).toHaveBeenCalledWith('create_quick_run', {
+        quickRun: input,
+        backendName: 'NAS',
+      });
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
+      expect(notificationSpy.showError).toHaveBeenCalledOnce();
+    });
+
     it('remove should delete quick run from backend and store', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
