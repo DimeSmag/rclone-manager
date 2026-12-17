@@ -80,9 +80,13 @@ object RcloneSafBridge {
       // JNI reinitialization and Activity recreation must never rewrite them.
       val configPath = context.filesDir.absolutePath
       val cachePath = context.cacheDir.absolutePath
+      val dataPath = context.applicationInfo.dataDir
       android.system.Os.setenv("HOME", configPath, true)
       android.system.Os.setenv("XDG_CONFIG_HOME", configPath, true)
       android.system.Os.setenv("XDG_CACHE_HOME", cachePath, true)
+      if (!dataPath.isNullOrBlank()) {
+        android.system.Os.setenv("XDG_DATA_HOME", dataPath, true)
+      }
       android.system.Os.setenv("TMPDIR", cachePath, true)
       android.system.Os.setenv("TMP", cachePath, true)
       // The Go runtime reads this when it loads. Without a limit its heap keeps growing until

@@ -1,5 +1,8 @@
 package main
 
+/*
+#include <stdlib.h>
+*/
 import "C"
 
 import (
@@ -11,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,9 +40,11 @@ type vfsHandleEntry struct {
 	vfs    *vfs.VFS
 }
 
+var isAndroidOS = runtime.GOOS == "android"
+
 var (
-	vfsMutex       sync.Mutex
-	vfsInstances   = make(map[string]*vfs.VFS)
+	vfsMutex     sync.Mutex
+	vfsInstances = make(map[string]*vfs.VFS)
 	// vfsUnannounced holds the instances the documents provider created that the app has not
 	// been told about yet. See takeCreatedVFS.
 	vfsUnannounced = make(map[*vfs.VFS]bool)
@@ -56,10 +62,39 @@ func ensureWritableCacheDir() {
 			_ = config.SetCacheDir(filepath.Join(tmpDir, "rclone"))
 		}
 	}
-	activeCache := config.GetCacheDir()
-	if activeCache != "" && !strings.HasPrefix(activeCache, "/data/local/tmp") {
-		bisync.DefaultWorkdir = filepath.Join(activeCache, "bisync")
+	if !isAndroidOS {
+		activeCache := config.GetCacheDir()
+		if activeCache != "" && !strings.HasPrefix(activeCache, "/data/local/tmp") {
+			bisync.DefaultWorkdir = filepath.Join(activeCache, "bisync")
+		}
 	}
+}
+
+// The Android c-shared runtime starts without the environment Kotlin prepared before dlopen.
+func cGetenv(key string) string {
+	cKey := C.CString(key)
+	defer C.free(unsafe.Pointer(cKey))
+	if value := C.getenv(cKey); value != nil {
+		return C.GoString(value)
+	}
+	return ""
+}
+
+func isAndroidTempPath(cleaned string) bool {
+	return cleaned == "/data/local/tmp" || strings.HasPrefix(cleaned, "/data/local/tmp/")
+}
+
+func androidBisyncWorkdir() string {
+	dataDir := filepath.Clean(strings.TrimSpace(cGetenv("XDG_DATA_HOME")))
+	if !filepath.IsAbs(dataDir) || isAndroidTempPath(dataDir) {
+		return ""
+	}
+	return filepath.Join(dataDir, "bisync")
+}
+
+// Set this only at startup because rclone reads DefaultWorkdir without synchronization.
+func initAndroidBisyncWorkdir() {
+	bisync.DefaultWorkdir = androidBisyncWorkdir()
 }
 
 func normalizeFsName(name string) string {
@@ -192,19 +227,41 @@ func rcSetCacheDir(ctx context.Context, in rc.Params) (out rc.Params, err error)
 	if err != nil {
 		return nil, fmt.Errorf("failed to set cache dir: %w", err)
 	}
-	bisync.DefaultWorkdir = filepath.Join(cachePath, "bisync")
+	if !isAndroidOS {
+		bisync.DefaultWorkdir = filepath.Join(cachePath, "bisync")
+	}
 	return rc.Params{"success": true, "cache_dir": config.GetCacheDir()}, nil
 }
 
-// fixBisyncWorkdir points a missing workdir, or one under /data/local/tmp (bisync's default
-// before the app sets its cache, which a profile may have saved), at the app's cache.
-func fixBisyncWorkdir(in rc.Params) {
-	if workdir, _ := in.GetString("workdir"); workdir != "" && !strings.HasPrefix(workdir, "/data/local/tmp") {
-		return
+// fixBisyncWorkdir replaces a missing workdir or a path under /data/local/tmp (treated as
+// an invalid Android system temp path) with XDG_DATA_HOME/bisync on Android and cacheDir/bisync elsewhere.
+func fixBisyncWorkdir(in rc.Params) error {
+	if !isAndroidOS {
+		if workdir, _ := in.GetString("workdir"); workdir != "" && !strings.HasPrefix(workdir, "/data/local/tmp") {
+			return nil
+		}
+		if cache := config.GetCacheDir(); cache != "" && !strings.HasPrefix(cache, "/data/local/tmp") {
+			in["workdir"] = filepath.Join(cache, "bisync")
+		}
+		return nil
 	}
-	if cache := config.GetCacheDir(); cache != "" && !strings.HasPrefix(cache, "/data/local/tmp") {
-		in["workdir"] = filepath.Join(cache, "bisync")
+
+	workdir, err := in.GetString("workdir")
+	if rc.NotErrParamNotFound(err) {
+		return nil
 	}
+	if trimmed := strings.TrimSpace(workdir); trimmed != "" && !isAndroidTempPath(filepath.Clean(trimmed)) {
+		return nil
+	}
+	target := bisync.DefaultWorkdir
+	if target == "" {
+		return errors.New("RCMAN_BISYNC_WORKDIR_UNAVAILABLE")
+	}
+	if err := os.MkdirAll(target, 0700); err != nil {
+		return fmt.Errorf("RCMAN_BISYNC_WORKDIR_CREATE_FAILED: %w", err)
+	}
+	in["workdir"] = target
+	return nil
 }
 
 func wrapBisyncEndpoint() {
@@ -217,7 +274,9 @@ func wrapBisyncEndpoint() {
 			Help:  originalBisync.Help,
 			Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
 				ensureWritableCacheDir()
-				fixBisyncWorkdir(in)
+				if err := fixBisyncWorkdir(in); err != nil {
+					return nil, err
+				}
 				return origFn(ctx, in)
 			},
 		})
@@ -226,6 +285,9 @@ func wrapBisyncEndpoint() {
 
 func init() {
 	ensureWritableCacheDir()
+	if isAndroidOS {
+		initAndroidBisyncWorkdir()
+	}
 	wrapBisyncEndpoint()
 
 	rc.Add(rc.Call{

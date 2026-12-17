@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/cmd/bisync"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/rc"
 )
 
@@ -281,6 +285,7 @@ func TestStreamHandlersReportCreatedVFSOnce(t *testing.T) {
 func TestSetCacheDirAndWildcardUnmount(t *testing.T) {
 	tmpDir := t.TempDir()
 	cacheDir := t.TempDir()
+	setBisyncTestPlatform(t, false)
 
 	// 1. Set cache directory via rc
 	setRes, err := rcSetCacheDir(context.Background(), rc.Params{
@@ -361,6 +366,8 @@ func TestVfsFindMatchingHierarchy(t *testing.T) {
 
 func TestBisyncWorkdirWrapper(t *testing.T) {
 	cacheDir := t.TempDir()
+	setBisyncTestPlatform(t, false)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	_, err := rcSetCacheDir(context.Background(), rc.Params{
 		"path": cacheDir,
 	})
@@ -380,17 +387,323 @@ func TestBisyncWorkdirWrapper(t *testing.T) {
 
 	// A saved default under /data/local/tmp and a missing workdir both move to the cache.
 	for _, in := range []rc.Params{{"workdir": "/data/local/tmp/rclone/bisync"}, {}} {
-		fixBisyncWorkdir(in)
+		if err := fixBisyncWorkdir(in); err != nil {
+			t.Fatal(err)
+		}
 		if in["workdir"] != expectedWorkdir {
 			t.Errorf("expected workdir %q, got %v", expectedWorkdir, in["workdir"])
 		}
 	}
+	if _, err := os.Stat(expectedWorkdir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixBisyncWorkdir created the cache workdir or stat failed: %v", err)
+	}
 
-	// A workdir the user chose stays.
-	chosen := rc.Params{"workdir": "/storage/emulated/0/bisync"}
-	fixBisyncWorkdir(chosen)
-	if chosen["workdir"] != "/storage/emulated/0/bisync" {
-		t.Errorf("expected the chosen workdir to stay, got %v", chosen["workdir"])
+	for _, workdir := range []string{"/storage/emulated/0/bisync", "  ", " /data/local/tmp/bisync "} {
+		in := rc.Params{"workdir": workdir}
+		if err := fixBisyncWorkdir(in); err != nil {
+			t.Fatal(err)
+		}
+		if in["workdir"] != workdir {
+			t.Errorf("expected workdir %q to stay, got %q", workdir, in["workdir"])
+		}
+	}
+}
+
+func setBisyncTestPlatform(t *testing.T, android bool) {
+	t.Helper()
+	if android && os.PathSeparator != '/' {
+		t.Skip("Android workdir tests require POSIX paths")
+	}
+	savedAndroid, savedWorkdir, savedCache := isAndroidOS, bisync.DefaultWorkdir, config.GetCacheDir()
+	t.Cleanup(func() {
+		isAndroidOS = savedAndroid
+		bisync.DefaultWorkdir = savedWorkdir
+		if err := config.SetCacheDir(savedCache); err != nil {
+			t.Error(err)
+		}
+	})
+	isAndroidOS = android
+}
+
+func TestAndroidBisyncWorkdir(t *testing.T) {
+	setBisyncTestPlatform(t, true)
+	for _, tc := range []struct {
+		name, dataDir, want string
+	}{
+		{name: "private absolute path", dataDir: "  //data/user/0/com.rclone.manager/./ ", want: "/data/user/0/com.rclone.manager/bisync"},
+		{name: "missing"},
+		{name: "empty"},
+		{name: "whitespace", dataDir: " \t "},
+		{name: "relative", dataDir: "relative/data"},
+		{name: "temporary root", dataDir: "/data/local/tmp"},
+		{name: "temporary child", dataDir: "//data/local/tmp/data"},
+		{name: "similar prefix", dataDir: "/data/local/tmp2", want: "/data/local/tmp2/bisync"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_DATA_HOME", tc.dataDir)
+			if tc.name == "missing" {
+				if err := os.Unsetenv("XDG_DATA_HOME"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := androidBisyncWorkdir(); got != tc.want {
+				t.Errorf("androidBisyncWorkdir() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAndroidBisyncDefaultWorkdirIsIndependentOfCache(t *testing.T) {
+	for _, mode := range []string{"valid", "empty", "relative"} {
+		t.Run(mode, func(t *testing.T) {
+			dataDir, cacheDir := t.TempDir(), t.TempDir()
+			setBisyncTestPlatform(t, true)
+			want := ""
+			switch mode {
+			case "valid":
+				t.Setenv("XDG_DATA_HOME", dataDir)
+				want = filepath.Join(dataDir, "bisync")
+			case "empty":
+				t.Setenv("XDG_DATA_HOME", "")
+			case "relative":
+				t.Setenv("XDG_DATA_HOME", "relative")
+			}
+			bisync.DefaultWorkdir = "/data/local/tmp/rclone/bisync"
+			initAndroidBisyncWorkdir()
+			if bisync.DefaultWorkdir != want {
+				t.Fatalf("initial workdir = %q, want %q", bisync.DefaultWorkdir, want)
+			}
+
+			newCache := filepath.Join(cacheDir, "rclone")
+			if out, err := rcSetCacheDir(context.Background(), rc.Params{"path": cacheDir}); err != nil || out["cache_dir"] != newCache {
+				t.Fatalf("rcSetCacheDir = %v, %v, want cache %q", out, err, newCache)
+			}
+			if bisync.DefaultWorkdir != want {
+				t.Fatalf("rcSetCacheDir changed the default workdir to %q", bisync.DefaultWorkdir)
+			}
+			if err := config.SetCacheDir("/data/local/tmp/rclone"); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("XDG_CACHE_HOME", cacheDir)
+			ensureWritableCacheDir()
+			if got := config.GetCacheDir(); got != newCache {
+				t.Fatalf("ensureWritableCacheDir set cache to %q, want %q", got, newCache)
+			}
+			if bisync.DefaultWorkdir != want {
+				t.Fatalf("ensureWritableCacheDir changed the default workdir to %q", bisync.DefaultWorkdir)
+			}
+
+			t.Setenv("XDG_DATA_HOME", cacheDir)
+			in := rc.Params{}
+			err := fixBisyncWorkdir(in)
+			if want != "" {
+				if err != nil || in["workdir"] != want {
+					t.Fatalf("fixBisyncWorkdir set workdir to %v, error %v, want %q", in["workdir"], err, want)
+				}
+				return
+			}
+			if err == nil || err.Error() != "RCMAN_BISYNC_WORKDIR_UNAVAILABLE" || in["workdir"] != nil {
+				t.Fatalf("missing default workdir resolved to %v with error %v", in["workdir"], err)
+			}
+			if _, rpcErr := rc.Calls.Get("sync/bisync").Fn(context.Background(), rc.Params{}); rpcErr == nil || rpcErr.Error() != err.Error() {
+				t.Fatalf("sync/bisync error = %v, want %v", rpcErr, err)
+			}
+		})
+	}
+}
+
+func TestFixAndroidBisyncWorkdir(t *testing.T) {
+	setBisyncTestPlatform(t, true)
+	dataDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	initAndroidBisyncWorkdir()
+	target := filepath.Join(dataDir, "bisync")
+	for _, workdir := range []any{"/storage/emulated/0/bisync", " /data/local/tmp2/bisync ", 42} {
+		in := rc.Params{"workdir": workdir}
+		if err := fixBisyncWorkdir(in); err != nil || in["workdir"] != workdir {
+			t.Errorf("workdir %v changed to %v, error %v", workdir, in["workdir"], err)
+		}
+	}
+	call := rc.Calls.Get("sync/bisync")
+	if _, err := call.Fn(context.Background(), rc.Params{"workdir": 42}); !rc.IsErrParamInvalid(err) {
+		t.Errorf("sync/bisync with non-string workdir returned %v, want ErrParamInvalid", err)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default workdir was created or stat failed: %v", err)
+	}
+	for _, in := range []rc.Params{
+		{}, {"workdir": ""}, {"workdir": " \t "}, {"workdir": "/data/local/tmp"},
+		{"workdir": "/data/local/tmp/rclone/bisync"}, {"workdir": " //data/local/tmp/rclone/bisync "},
+	} {
+		if err := fixBisyncWorkdir(in); err != nil || in["workdir"] != target {
+			t.Fatalf("workdir = %v, error %v, want %q", in["workdir"], err, target)
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode().Perm() != 0700 {
+			t.Errorf("created workdir with mode %v, want a directory with mode 0700", info.Mode())
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAndroidBisyncWithInaccessibleDefaultWorkdir(t *testing.T) {
+	path1, path2, cacheDir, dataDir, custom := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	setAndroidBisyncTestDirs(t, cacheDir, dataDir)
+	writeBisyncTestFile(t, dataDir, "bisync", "not a directory")
+	writeBisyncTestFile(t, path1, "first.txt", "first")
+
+	var pathErr *os.PathError
+	if err := fixBisyncWorkdir(rc.Params{}); !errors.As(err, &pathErr) {
+		t.Fatalf("fixBisyncWorkdir error = %v, want a filesystem error", err)
+	}
+	ctx := context.Background()
+	call := rc.Calls.Get("sync/bisync")
+	in := rc.Params{"path1": path1, "path2": path2, "resync": true}
+	if _, err := call.Fn(ctx, in); !errors.As(err, &pathErr) || !strings.HasPrefix(err.Error(), "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: ") {
+		t.Fatalf("sync/bisync error = %v, want the creation error code with a filesystem cause", err)
+	}
+	if _, err := rcSetCacheDir(ctx, rc.Params{"path": cacheDir}); err != nil {
+		t.Fatal(err)
+	}
+	in["workdir"] = custom
+	if out, err := call.Fn(ctx, in); err != nil || out["workDir"] != custom {
+		t.Fatalf("sync/bisync with explicit workdir = %v, %v, want workdir %q", out, err, custom)
+	}
+	checkBisyncTestFile(t, path2, "first.txt", "first")
+}
+
+func setAndroidBisyncTestDirs(t *testing.T, cacheDir, dataDir string) {
+	t.Helper()
+	setBisyncTestPlatform(t, true)
+	t.Setenv("XDG_CACHE_HOME", cacheDir)
+	t.Setenv("TMPDIR", cacheDir)
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	if _, err := rcSetCacheDir(context.Background(), rc.Params{"path": cacheDir}); err != nil {
+		t.Fatal(err)
+	}
+	initAndroidBisyncWorkdir()
+}
+
+func runBisyncBatch(t *testing.T, path1, path2 string, resync bool, workdir string) rc.Params {
+	t.Helper()
+	call := rc.Calls.Get("job/batch")
+	if call == nil {
+		t.Fatal("job/batch is not registered")
+	}
+	input := map[string]any{"_path": "sync/bisync", "path1": path1, "path2": path2, "resync": resync}
+	if workdir != "" {
+		input["workdir"] = workdir
+	}
+	out, err := call.Fn(context.Background(), rc.Params{"inputs": []any{input}})
+	if err != nil {
+		t.Fatalf("job/batch failed: %v", err)
+	}
+	results, ok := out["results"].([]rc.Params)
+	if !ok || len(results) != 1 {
+		t.Fatalf("job/batch returned unexpected results: %v", out)
+	}
+	return results[0]
+}
+
+func writeBisyncTestFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkBisyncTestFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != content {
+		t.Fatalf("reading %s got %q, %v, want %q", path, got, err, content)
+	}
+}
+
+func bisyncListings(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.lst"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listings := make(map[string]string, len(paths))
+	for _, path := range paths {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listings[filepath.Base(path)] = string(content)
+	}
+	return listings
+}
+
+func TestAndroidBisyncBatchSurvivesCacheCleanup(t *testing.T) {
+	path1, path2, cacheDir, dataDir, custom := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	setAndroidBisyncTestDirs(t, cacheDir, dataDir)
+	workdir := filepath.Join(dataDir, "bisync")
+	cacheWorkdir := filepath.Join(cacheDir, "rclone", "bisync")
+	writeBisyncTestFile(t, path1, "first.txt", "first")
+	writeBisyncTestFile(t, path1, "unchanged.txt", "unchanged")
+	if result := runBisyncBatch(t, path1, path2, true, ""); result["workDir"] != workdir {
+		t.Fatalf("initial bisync result = %v, want workdir %q", result, workdir)
+	}
+	checkBisyncTestFile(t, path2, "first.txt", "first")
+	if len(bisyncListings(t, workdir)) != 2 || len(bisyncListings(t, cacheWorkdir)) != 0 {
+		t.Fatal("expected both listings in the persistent workdir only")
+	}
+	if err := os.RemoveAll(cacheDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeBisyncTestFile(t, path1, "second.txt", "second")
+	writeBisyncTestFile(t, path2, "first.txt", "changed on path2")
+	if result := runBisyncBatch(t, path1, path2, false, ""); result["workDir"] != workdir {
+		t.Fatalf("bisync after cache cleanup = %v, want workdir %q", result, workdir)
+	}
+	checkBisyncTestFile(t, path2, "second.txt", "second")
+	checkBisyncTestFile(t, path1, "first.txt", "changed on path2")
+	before := bisyncListings(t, workdir)
+	if result := runBisyncBatch(t, path1, path2, true, custom); result["workDir"] != custom {
+		t.Fatalf("bisync with explicit workdir = %v, want workdir %q", result, custom)
+	}
+	if len(bisyncListings(t, custom)) != 2 || !maps.Equal(before, bisyncListings(t, workdir)) {
+		t.Fatal("expected custom listings and unchanged persistent listings")
+	}
+}
+
+func TestAndroidBisyncBatchAbortsWithoutPersistentListings(t *testing.T) {
+	path1, path2, cacheDir, dataDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	setAndroidBisyncTestDirs(t, cacheDir, dataDir)
+	cacheWorkdir := filepath.Join(cacheDir, "rclone", "bisync")
+	workdir := filepath.Join(dataDir, "bisync")
+	writeBisyncTestFile(t, path1, "first.txt", "first")
+	if result := runBisyncBatch(t, path1, path2, true, cacheWorkdir); result["workDir"] != cacheWorkdir {
+		t.Fatalf("initial bisync result = %v, want workdir %q", result, cacheWorkdir)
+	}
+	oldListings := bisyncListings(t, cacheWorkdir)
+	if len(oldListings) != 2 || len(bisyncListings(t, workdir)) != 0 {
+		t.Fatal("expected both listings in the old cache workdir only")
+	}
+	writeBisyncTestFile(t, path1, "second.txt", "second")
+	if result := runBisyncBatch(t, path1, path2, false, ""); result["error"] != bisync.ErrBisyncAborted.Error() {
+		t.Fatalf("bisync without listings = %v, want %v", result, bisync.ErrBisyncAborted)
+	}
+	checkBisyncTestFile(t, path1, "first.txt", "first")
+	checkBisyncTestFile(t, path1, "second.txt", "second")
+	checkBisyncTestFile(t, path2, "first.txt", "first")
+	if _, err := os.Stat(filepath.Join(path2, "second.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new file was copied or stat failed: %v", err)
+	}
+	if !maps.Equal(oldListings, bisyncListings(t, cacheWorkdir)) || len(bisyncListings(t, workdir)) != 0 {
+		t.Fatal("expected unchanged cache listings and no persistent listings")
 	}
 }
 

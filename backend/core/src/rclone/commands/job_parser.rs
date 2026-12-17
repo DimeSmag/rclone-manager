@@ -189,8 +189,8 @@ pub fn resolve_job_outcome(
     let error = job_status
         .get("error")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+        .unwrap_or("");
+    let trimmed_error = error.trim();
     let mut outcome = JobOutcome {
         success: job_status
             .get("success")
@@ -200,7 +200,8 @@ pub fn resolve_job_outcome(
             .get("stopped")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        error_msg: (!error.is_empty()).then(|| error.to_string()),
+        error_msg: map_bisync_workdir_error(job_type, error)
+            .or_else(|| (!trimmed_error.is_empty()).then(|| trimmed_error.to_string())),
         cryptcheck_output: None,
     };
 
@@ -217,6 +218,27 @@ pub fn resolve_job_outcome(
         }
     }
     outcome
+}
+
+/// Maps the exact error formats emitted by the Android librclone bisync wrapper.
+fn map_bisync_workdir_error(job_type: &JobType, error: &str) -> Option<String> {
+    if *job_type != JobType::Bisync {
+        return None;
+    }
+    if error == "RCMAN_BISYNC_WORKDIR_UNAVAILABLE" {
+        return Some(crate::localized_error!(
+            "backendErrors.operations.bisyncWorkdirUnavailable"
+        ));
+    }
+    if error
+        .strip_prefix("RCMAN_BISYNC_WORKDIR_CREATE_FAILED: ")
+        .is_some_and(|cause| !cause.trim().is_empty())
+    {
+        return Some(crate::localized_error!(
+            "backendErrors.operations.bisyncWorkdirCreateFailed"
+        ));
+    }
+    None
 }
 
 fn output_flags_error(output: &Value) -> bool {
@@ -308,6 +330,15 @@ fn apply_batch_results(
     };
     let all_sources = source_paths.join(", ");
     for (index, result) in results.iter().enumerate() {
+        if let Some(error) = result
+            .get("error")
+            .and_then(Value::as_str)
+            .and_then(|error| map_bisync_workdir_error(job_type, error))
+        {
+            outcome.success = false;
+            outcome.error_msg = Some(error);
+            return;
+        }
         let Some(error) = batch_failure(result, job_type) else {
             continue;
         };
@@ -466,6 +497,82 @@ mod tests {
             res["missingOnDst"].as_array().unwrap(),
             &vec![serde_json::json!("file2.txt")]
         );
+    }
+
+    #[test]
+    fn localizes_bisync_workdir_failure_from_batch_output() {
+        for (error, expected) in [
+            (
+                "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device",
+                "backendErrors.operations.bisyncWorkdirCreateFailed",
+            ),
+            (
+                "RCMAN_BISYNC_WORKDIR_UNAVAILABLE",
+                "backendErrors.operations.bisyncWorkdirUnavailable",
+            ),
+        ] {
+            let status = json!({
+                "success": true,
+                "output": { "results": [{ "error": error }] }
+            });
+            let outcome = resolve_job_outcome(&status, &JobType::Bisync, &["remote:path".into()]);
+            assert!(!outcome.success);
+            assert_eq!(outcome.error_msg.as_deref(), Some(expected), "{error}");
+
+            let outcome = resolve_job_outcome(&status, &JobType::Sync, &["remote:path".into()]);
+            assert_eq!(outcome.error_msg, Some(format!("remote:path: {error}")));
+        }
+    }
+
+    #[test]
+    fn localizes_direct_bisync_workdir_failure_only_for_bisync() {
+        let error = "RCMAN_BISYNC_WORKDIR_UNAVAILABLE";
+        let status = json!({
+            "success": false,
+            "error": error,
+        });
+        let outcome = resolve_job_outcome(&status, &JobType::Bisync, &[]);
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_msg.as_deref(),
+            Some("backendErrors.operations.bisyncWorkdirUnavailable")
+        );
+
+        let outcome = resolve_job_outcome(&status, &JobType::Sync, &[]);
+        assert!(!outcome.success);
+        assert_eq!(outcome.error_msg.as_deref(), Some(error));
+    }
+
+    #[test]
+    fn bisync_workdir_codes_in_batch_paths_are_kept_as_paths() {
+        let status = json!({
+            "success": true,
+            "output": { "results": [{
+                "input": { "path1": "remote:RCMAN_BISYNC_WORKDIR_UNAVAILABLE" },
+                "error": "bisync aborted"
+            }] }
+        });
+        let outcome = resolve_job_outcome(&status, &JobType::Bisync, &[]);
+        assert!(!outcome.success);
+        assert_eq!(
+            outcome.error_msg.as_deref(),
+            Some("remote:RCMAN_BISYNC_WORKDIR_UNAVAILABLE: bisync aborted")
+        );
+    }
+
+    #[test]
+    fn keeps_bisync_errors_that_do_not_match_the_wrapper_format() {
+        for error in [
+            "RCMAN_BISYNC_WORKDIR_UNAVAILABLE.tmp",
+            "RCMAN_BISYNC_WORKDIR_UNAVAILABLE: bisync aborted",
+            "RCMAN_BISYNC_WORKDIR_CREATE_FAILED",
+            "RCMAN_BISYNC_WORKDIR_CREATE_FAILED: ",
+            "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: permission denied",
+        ] {
+            let status = json!({ "success": false, "error": error });
+            let outcome = resolve_job_outcome(&status, &JobType::Bisync, &[]);
+            assert_eq!(outcome.error_msg.as_deref(), Some(error.trim()), "{error}");
+        }
     }
 
     #[test]

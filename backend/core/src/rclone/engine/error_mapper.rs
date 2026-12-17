@@ -489,11 +489,23 @@ mod tests {
     }
 
     #[test]
+    fn general_errors_ignore_bisync_workdir_codes() {
+        assert_eq!(map_rclone_error("RCMAN_BISYNC_WORKDIR_UNAVAILABLE"), None);
+        assert_eq!(
+            map_rclone_error(
+                "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device"
+            ),
+            Some("backendErrors.file.diskFull".to_string())
+        );
+    }
+
+    #[test]
     fn an_aborted_bisync_says_how_to_recover() {
         let expected = Some("backendErrors.operations.bisyncAborted".to_string());
         for err in [
             "bisync aborted",
             "TflCloud:test: bisync aborted",
+            "remote:RCMAN_BISYNC_WORKDIR_UNAVAILABLE: bisync aborted",
             "one: bisync aborted; two: bisync aborted",
         ] {
             assert_eq!(map_rclone_error(err), expected, "{err}");
