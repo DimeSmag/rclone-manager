@@ -1253,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Yeniden Eşitleme Modu",
-    "help": "“Yeniden Senkronize Et” eylemi seçildiğinde tercih edilecek sürüm. Tercih yalnızca o çalıştırmada geçerlidir. Tercih belirtilmezse Yol 1 kullanılır."
+    "help": "“Yeniden Senkronize Et” eylemi seçildiğinde öncelik verilecek sürüm. Normal çift yönlü senkronizasyonlarda bu tercih kullanılmaz. Tercih belirtilmezse Yol 1 önceliklidir."
   },
   "compare": {
     "title": "Karşılaştır",

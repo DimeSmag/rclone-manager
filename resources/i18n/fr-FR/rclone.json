@@ -1253,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Mode de Resynchronisation",
-    "help": "Version à privilégier lorsque vous choisissez « Resynchroniser ». Cette préférence vaut pour cette seule exécution. Par défaut, le chemin 1 est utilisé."
+    "help": "Version à privilégier lorsque vous choisissez « Resynchroniser ». Les synchronisations bidirectionnelles ordinaires ignorent cette préférence. Par défaut, le chemin 1 est prioritaire."
   },
   "compare": {
     "title": "Comparer",

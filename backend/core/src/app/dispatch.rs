@@ -167,6 +167,10 @@ mod tests {
             Some(json!({
                 "backendName": "Local", "path1": "/a", "path2": "drive:a", "dryRun": false
             })),
+            Some(json!({
+                "backendName": "Local", "path1": "/a", "path2": "drive:a", "dryRun": true,
+                "mode": "newer"
+            })),
         ] {
             let mut profile = json!({"remoteName": "drive", "profileName": "Daily"});
             let mut quick_run = json!({"quickRunId": "missing"});

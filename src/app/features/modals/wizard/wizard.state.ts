@@ -1208,6 +1208,11 @@ export class WizardState {
     }
   }
 
+  acknowledgePreviewFailure(): void {
+    const state = this.preview();
+    if (state.state === 'failed' && state.error) this.preview.set({ state: 'idle' });
+  }
+
   private previewFailure(error: unknown): PreviewState {
     console.error('[Wizard] The dry run failed:', error);
     if (!(error instanceof WizardPreviewError)) return { state: 'failed' };

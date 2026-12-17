@@ -179,6 +179,9 @@
             {{ 'common.retry' | translate }}
           </button>
         }
+        <button bannerAction matButton type="button" (click)="state.acknowledgePreviewFailure()">
+          {{ 'common.acknowledge' | translate }}
+        </button>
       </app-alert-banner>
     } @else if (p.canPreview || state.previewBlocksStart()) {
       <div class="preview-card">

@@ -3,7 +3,7 @@ import { computed, signal } from '@angular/core';
 import { TranslateService } from '@ngx-translate/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { JOB_STATUS, JobInfo, QuickRun, QuickRunInput } from '@app/types';
-import { WizardService } from './wizard.service';
+import { WizardPreviewError, WizardService } from './wizard.service';
 import { QuickRunService } from './quick-run.service';
 import { ApiClientService } from '../infrastructure/platform/api-client.service';
 import { NotificationService } from '../ui/notification.service';
@@ -394,6 +394,46 @@ describe('WizardService', () => {
 
       await expect(pending).resolves.toBeNull();
       expect(start).not.toHaveBeenCalled();
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+    });
+
+    it('stops and removes a preview cancelled while waiting for the job to appear', async () => {
+      const abort = new AbortController();
+      const onStarted = vi.fn();
+      let finishStop!: (stopped: boolean) => void;
+      save.mockResolvedValue({ id: 'tmp' });
+      start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+      stop.mockReturnValue(new Promise(resolve => (finishStop = resolve)));
+      const pending = service.preview(input(), 'p', onStarted, { signal: abort.signal });
+
+      await vi.waitFor(() => expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1'));
+      TestBed.tick();
+      expect(jobs()).toEqual([]);
+      abort.abort();
+
+      expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', 7);
+      expect(remove).not.toHaveBeenCalled();
+      finishStop(true);
+      await expect(pending).resolves.toBeNull();
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+    });
+
+    it('reports an unconfirmed cancellation if start yields no execution after abort', async () => {
+      const abort = new AbortController();
+      let finishStart!: (execution: null) => void;
+      save.mockResolvedValue({ id: 'tmp' });
+      start.mockReturnValue(new Promise(resolve => (finishStart = resolve)));
+      const pending = service.preview(input(), 'p', undefined, { signal: abort.signal });
+      const failed = expect(pending).rejects.toMatchObject(
+        new WizardPreviewError('modals.bisyncResync.previewCancelFailed')
+      );
+
+      await vi.waitFor(() => expect(start).toHaveBeenCalledExactlyOnceWith('tmp'));
+      abort.abort();
+      finishStart(null);
+
+      await failed;
+      expect(stop).not.toHaveBeenCalled();
       expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
     });
 

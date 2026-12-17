@@ -217,14 +217,26 @@ describe('AppDetailComponent', () => {
     fixture.componentRef.setInput('remoteSettings', { mountConfigs: {} });
   });
 
-  it.each(['confirm', 'quick run confirm', 'cancel', 'backend change', 'quick run change'])(
-    'emits the captured one-time resync only after a valid confirmation (%s)',
-    action => {
+  it.each([
+    { action: 'confirm' },
+    { action: 'quick run confirm', flags: { backend: { dry_run: true } } },
+    { action: 'quick run confirm', flags: { backend: { _config: { DryRun: true } } } },
+    {
+      action: 'quick run confirm',
+      flags: { backend: { dry_run: true }, dry_run: false },
+      dryRun: false,
+    },
+    { action: 'cancel' },
+    { action: 'backend change' },
+    { action: 'quick run change' },
+  ])(
+    'emits the captured one-time resync only after a valid confirmation ($action, $flags)',
+    ({ action, flags = { dry_run: true }, dryRun = true }) => {
       const rclone = {
         path1: '/local/$(os)',
         path2: 'drive:folder',
-        dry_run: true,
         resyncMode: 'newer',
+        ...flags,
       };
       fixture.componentRef.setInput('mainOperationType', 'operations');
       fixture.componentRef.setInput('selectedSyncOperation', 'bisync');
@@ -251,6 +263,8 @@ describe('AppDetailComponent', () => {
       const events: StartJobEvent[] = [];
       component.startJob.subscribe(event => events.push(event));
 
+      fixture.detectChanges();
+      expect(component.isDryRun()).toBe(dryRun);
       component.confirmResync();
       expect(dialog.open).toHaveBeenCalledTimes(1);
       expect(vi.mocked(dialog.open).mock.calls[0][1]?.data).toMatchObject({
@@ -258,7 +272,7 @@ describe('AppDetailComponent', () => {
           backendName: 'Local',
           path1: '/local/$(os)',
           path2: 'drive:folder',
-          dryRun: true,
+          dryRun,
         },
         preference: 'newer',
       });
@@ -266,6 +280,8 @@ describe('AppDetailComponent', () => {
       if (action === 'quick run change') {
         fixture.componentRef.setInput('quickRun', { ...component.quickRun(), id: 'qr-b' });
       }
+      fixture.detectChanges();
+      expect(close).toHaveBeenCalledTimes(action.endsWith('change') ? 1 : 0);
       closed.next(action === 'cancel' ? undefined : 'path2');
       closed.complete();
 
@@ -281,7 +297,7 @@ describe('AppDetailComponent', () => {
                   backendName: 'Local',
                   path1: '/local/$(os)',
                   path2: 'drive:folder',
-                  dryRun: true,
+                  dryRun,
                   mode: 'path2',
                 },
               },

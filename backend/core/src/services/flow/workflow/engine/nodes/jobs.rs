@@ -625,7 +625,6 @@ mod tests {
     fn test_workflow_bisync_and_transfer_dry_run_payload_generation() {
         let dry_run = true;
 
-        // 1. Bisync: the dry run reaches rclone only as the flat `dry_run`.
         let bisync_params = crate::rclone::commands::sync::GenericTransferParams {
             resync: None,
             source: "remote:path1".to_string(),
@@ -669,7 +668,6 @@ mod tests {
                 .is_none()
         );
 
-        // 2. Standard Sync payload verification
         let sync_params = crate::rclone::commands::sync::GenericTransferParams {
             resync: None,
             source: "src:".to_string(),

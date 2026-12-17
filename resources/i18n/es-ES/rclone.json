@@ -1253,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Modo de Resincronización",
-    "help": "Versión preferida al elegir «Resincronizar». La preferencia solo se usa en esa ejecución. Si no hay preferencia, se usa la ruta 1."
+    "help": "Versión preferida al elegir «Resincronizar». Las sincronizaciones bidireccionales normales no usan esta preferencia. Si no se indica ninguna, se da prioridad a la ruta 1."
   },
   "compare": {
     "title": "Comparar",

@@ -3407,7 +3407,7 @@
       },
       "previewCancelling": "正在停止预览…",
       "previewCancelFailed": "无法确认预览是否已停止。请检查任务状态。",
-      "previewCleanupFailed": "无法移除临时预览。请先检查对应的快速运行，再重新设置。"
+      "previewCleanupFailed": "无法移除临时预览。请先检查对应的快捷运行，再重新设置。"
     }
   },
   "nautilus": {

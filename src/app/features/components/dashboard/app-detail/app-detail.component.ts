@@ -128,7 +128,31 @@ const LEGACY_DRY_RUN = ['dryRun', 'DryRun'] as const;
 function dryRunOf(options: unknown): boolean {
   const saved = (options ?? {}) as Record<string, unknown>;
   const config = saved['_config'] as Record<string, unknown> | undefined;
-  return (saved['dry_run'] ?? saved['dryRun'] ?? saved['DryRun'] ?? config?.['DryRun']) === true;
+  const key = ['dry_run', ...LEGACY_DRY_RUN].find(name => Object.hasOwn(saved, name));
+  return (key === undefined ? config?.['DryRun'] : saved[key]) === true;
+}
+
+/** Bisync reads dry-run flags after the backend flattens the legacy option sections in key order. */
+function bisyncDryRunOf(options: unknown): boolean {
+  const saved = (options ?? {}) as Record<string, unknown>;
+  const flat: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(saved).sort()) {
+    const value = saved[key];
+    if (
+      ['backend', 'filter', 'vfs'].includes(key) &&
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    ) {
+      const section = value as Record<string, unknown>;
+      for (const name of Object.keys(section).sort()) {
+        flat[name.replace(/^-+/, '').replaceAll('-', '_')] = section[name];
+      }
+    } else {
+      flat[key.replace(/^-+/, '').replaceAll('-', '_')] = value;
+    }
+  }
+  return dryRunOf(flat);
 }
 
 /** `options` with the dry run as `dry_run` (left out when `value` is undefined), and no older name. */
@@ -1030,7 +1054,7 @@ export class AppDetailComponent {
       backendName: this.backendService.activeBackend(),
       path1,
       path2,
-      dryRun: dryRunOf(rclone),
+      dryRun: bisyncDryRunOf(rclone),
     };
     return {
       options,
@@ -1123,12 +1147,13 @@ export class AppDetailComponent {
 
   private getDryRunState(opType: string, profile: string): boolean {
     if (this.mode() === 'quickRun') {
-      const rclone = (this.quickRun()?.config?.rclone ?? {}) as Record<string, unknown>;
-      if (opType === 'bisync') return dryRunOf(rclone);
-      return dryRunOf(rclone['backend'] ?? rclone);
+      const config = this.quickRun()?.config;
+      const rclone = config?.rclone;
+      if (opType === 'bisync') return bisyncDryRunOf(rclone ?? config);
+      return dryRunOf(rclone?.['backend'] ?? rclone);
     }
     if (opType === 'bisync') {
-      return dryRunOf(this.getProfileConfigMap<BisyncConfig>('bisync')?.[profile]?.rclone);
+      return bisyncDryRunOf(this.getProfileConfigMap<BisyncConfig>('bisync')?.[profile]?.rclone);
     }
     if (operationHas(opType, 'backendProfile')) {
       const backendProfileName = this.currentAppConfig()?.backendProfile || DEFAULT_PROFILE_NAME;

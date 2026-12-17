@@ -164,8 +164,6 @@ impl GenericTransferParams {
         let mut builder =
             crate::rclone::commands::common::RclonePayloadBuilder::from_rclone_config(&config);
 
-        // A dry run reaches rclone under one name, the flat `dry_run` every call reads; the
-        // names it was saved under go.
         let is_dry_run = self.resolve_dry_run();
         let mut backend_opts = self.backend_options.clone();
         let body = builder.as_map_mut();

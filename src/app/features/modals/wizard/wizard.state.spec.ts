@@ -1153,6 +1153,7 @@ describe('WizardState', () => {
       }
       expect(component.previewBlocksStart()).toBe(true);
       const recovering = component.recoverPreview();
+      component.acknowledgePreviewFailure();
       await component.runPreview();
       await component.apply();
       expect(wizard.preview).toHaveBeenCalledTimes(1);
@@ -1160,6 +1161,44 @@ describe('WizardState', () => {
       finishRecovery();
       await recovering;
       expect(component.preview()).toEqual({ state: 'idle' });
+      await component.runPreview();
+      expect(wizard.preview).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each([false, true])(
+    'allows an explicit reset after cancellation could not be confirmed (can retry stop: %s)',
+    async canRetry => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      const recover = vi.fn();
+      const error = new WizardPreviewError(
+        'modals.bisyncResync.previewCancelFailed',
+        canRetry ? recover : undefined
+      );
+      recover.mockRejectedValue(error);
+      let rejectPreview!: (error: Error) => void;
+      wizard.preview
+        .mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)))
+        .mockResolvedValue(null);
+
+      const running = component.runPreview();
+      const cancelling = component.cancelPreview();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      rejectPreview(error);
+      await cancelling;
+      await running;
+      if (canRetry) await component.recoverPreview();
+      expect(component.previewBlocksStart()).toBe(true);
+      expect(component.preview()).toEqual({ state: 'failed', error });
+
+      component.acknowledgePreviewFailure();
+      expect(component.preview()).toEqual({ state: 'idle' });
+      expect(component.previewBlocksStart()).toBe(false);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
       await component.runPreview();
       expect(wizard.preview).toHaveBeenCalledTimes(2);
     }
