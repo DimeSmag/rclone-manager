@@ -649,6 +649,7 @@ func TestAndroidBisyncBatchSurvivesCacheCleanup(t *testing.T) {
 	workdir := filepath.Join(dataDir, "bisync")
 	cacheWorkdir := filepath.Join(cacheDir, "rclone", "bisync")
 	writeBisyncTestFile(t, path1, "first.txt", "first")
+	writeBisyncTestFile(t, path1, "unchanged.txt", "unchanged")
 	if result := runBisyncBatch(t, path1, path2, true, ""); result["workDir"] != workdir {
 		t.Fatalf("initial bisync result = %v, want workdir %q", result, workdir)
 	}
@@ -663,10 +664,12 @@ func TestAndroidBisyncBatchSurvivesCacheCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeBisyncTestFile(t, path1, "second.txt", "second")
+	writeBisyncTestFile(t, path2, "first.txt", "changed on path2")
 	if result := runBisyncBatch(t, path1, path2, false, ""); result["workDir"] != workdir {
 		t.Fatalf("bisync after cache cleanup = %v, want workdir %q", result, workdir)
 	}
 	checkBisyncTestFile(t, path2, "second.txt", "second")
+	checkBisyncTestFile(t, path1, "first.txt", "changed on path2")
 	before := bisyncListings(t, workdir)
 	if result := runBisyncBatch(t, path1, path2, true, custom); result["workDir"] != custom {
 		t.Fatalf("bisync with explicit workdir = %v, want workdir %q", result, custom)

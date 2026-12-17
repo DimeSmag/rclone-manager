@@ -13,10 +13,6 @@ pub fn map_rclone_error(raw_error: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(mapped) = map_bisync_workdir_error(trimmed) {
-        return Some(mapped);
-    }
-
     let raw_lower = trimmed.to_lowercase();
 
     // -------------------------------------------------------------------------
@@ -294,21 +290,6 @@ pub fn map_rclone_error(raw_error: &str) -> Option<String> {
     None
 }
 
-/// Maps the error codes from the Android librclone bisync wrapper, including in batch errors.
-pub(crate) fn map_bisync_workdir_error(raw_error: &str) -> Option<String> {
-    raw_error
-        .split([':', ';'])
-        .find_map(|part| match part.trim() {
-            "RCMAN_BISYNC_WORKDIR_UNAVAILABLE" => Some(crate::localized_error!(
-                "backendErrors.operations.bisyncWorkdirUnavailable"
-            )),
-            "RCMAN_BISYNC_WORKDIR_CREATE_FAILED" => Some(crate::localized_error!(
-                "backendErrors.operations.bisyncWorkdirCreateFailed"
-            )),
-            _ => None,
-        })
-}
-
 /// Maps a job execution error to a localized message, falling back to the raw error.
 #[must_use]
 pub fn map_or_wrap_job_error(raw_error: &str) -> String {
@@ -508,26 +489,13 @@ mod tests {
     }
 
     #[test]
-    fn maps_android_bisync_workdir_codes_before_generic_filesystem_errors() {
-        for (error, expected) in [
-            (
-                "RCMAN_BISYNC_WORKDIR_UNAVAILABLE",
-                "backendErrors.operations.bisyncWorkdirUnavailable",
-            ),
-            (
-                "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device",
-                "backendErrors.operations.bisyncWorkdirCreateFailed",
-            ),
-            (
-                "remote:first: RCMAN_BISYNC_WORKDIR_UNAVAILABLE; remote:second: no space left on device",
-                "backendErrors.operations.bisyncWorkdirUnavailable",
-            ),
-        ] {
-            assert_eq!(map_or_wrap_job_error(error), expected, "{error}");
-        }
+    fn general_errors_ignore_bisync_workdir_codes() {
+        assert_eq!(map_rclone_error("RCMAN_BISYNC_WORKDIR_UNAVAILABLE"), None);
         assert_eq!(
-            map_rclone_error("RCMAN_BISYNC_WORKDIR_UNAVAILABLE.tmp"),
-            None
+            map_rclone_error(
+                "remote:path: RCMAN_BISYNC_WORKDIR_CREATE_FAILED: mkdir /data/bisync: no space left on device"
+            ),
+            Some("backendErrors.file.diskFull".to_string())
         );
     }
 
@@ -537,6 +505,7 @@ mod tests {
         for err in [
             "bisync aborted",
             "TflCloud:test: bisync aborted",
+            "remote:RCMAN_BISYNC_WORKDIR_UNAVAILABLE: bisync aborted",
             "one: bisync aborted; two: bisync aborted",
         ] {
             assert_eq!(map_rclone_error(err), expected, "{err}");
