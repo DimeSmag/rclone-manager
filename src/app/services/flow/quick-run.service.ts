@@ -277,15 +277,19 @@ export class QuickRunService extends TauriBaseService {
     const qr = this._quickRuns().find(q => q.id === id);
     return this.executeAction(id, 'stop', async () => {
       try {
-        await this.invokeWithNotification(
-          'stop_quick_run',
-          { quickRunId: id, ...(jobId === undefined ? {} : { jobId }) },
-          {
-            errorKey: 'flow.quickRun.errors.failedStop',
-            errorParams: { name: qr?.name ?? id },
-          }
-        );
-        return jobId === undefined ? undefined : true;
+        if (jobId === undefined) {
+          await this.invokeWithNotification(
+            'stop_quick_run',
+            { quickRunId: id },
+            {
+              errorKey: 'flow.quickRun.errors.failedStop',
+              errorParams: { name: qr?.name ?? id },
+            }
+          );
+          return;
+        }
+        await this.invokeCommand('stop_quick_run', { quickRunId: id, jobId });
+        return true;
       } catch (err) {
         console.error('[QuickRunService] stop_quick_run failed:', err);
         return jobId === undefined ? undefined : false;

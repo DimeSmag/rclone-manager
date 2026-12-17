@@ -403,6 +403,7 @@ describe('WizardService', () => {
         let resolveStart!: (execution: { executeId: string; jobId: number }) => void;
         const abort = new AbortController();
         const onStarted = vi.fn();
+        let finishStop!: (stopped: boolean) => void;
         const request = {
           backendName: 'Local',
           path1: '/a',
@@ -417,7 +418,9 @@ describe('WizardService', () => {
         };
         save.mockResolvedValue({ ...bisync, id: 'tmp' });
         start.mockReturnValue(new Promise(resolve => (resolveStart = resolve)));
-        stop.mockResolvedValue(ok);
+        stop
+          .mockReturnValueOnce(new Promise(resolve => (finishStop = resolve)))
+          .mockResolvedValue(true);
         const pending = service.preview(bisync, 'p', onStarted, {
           signal: abort.signal,
           resync: request,
@@ -440,11 +443,41 @@ describe('WizardService', () => {
           path2: 'drive:a',
           dry_run: true,
         });
-        jobs.set([job(JOB_STATUS.Stopped)]);
+        jobs.set([job(JOB_STATUS.Failed, { lastError: 'context canceled' })]);
+        finishStop(ok);
         await finished;
         expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+        if (!ok) {
+          const error = await pending.catch(error => error);
+          await error.recover();
+          expect(stop.mock.calls).toEqual([
+            ['tmp', 7],
+            ['tmp', 7],
+          ]);
+          expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+        }
       }
     );
+
+    it('retries temporary-record cleanup only on the backend that saved it', async () => {
+      const abort = new AbortController();
+      let finishSave!: (run: QuickRun) => void;
+      save.mockReturnValue(new Promise(resolve => (finishSave = resolve)));
+      const pending = service.preview(input(), 'p', undefined, { signal: abort.signal });
+      activeBackend.set('NAS');
+      abort.abort();
+      finishSave({ ...input(), id: 'tmp' });
+
+      await expect(pending).rejects.toThrow('modals.bisyncResync.previewCleanupFailed');
+      expect(start).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      const error = await pending.catch(error => error);
+      await expect(error.recover()).rejects.toThrow('modals.bisyncResync.previewCleanupFailed');
+      expect(remove).not.toHaveBeenCalled();
+      activeBackend.set('Local');
+      await error.recover();
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+    });
 
     it('reads no report for an operation that keeps none and survives a missing one', async () => {
       save.mockResolvedValue({ id: 'tmp' });
@@ -456,8 +489,11 @@ describe('WizardService', () => {
       expect(check?.fileLevel).toBe(false);
 
       getJobReport.mockRejectedValue(new Error('gone'));
-      const copy = await service.preview({ ...input(), operationType: 'copy' }, 'p');
+      const copy = await service.preview(input(), 'p', undefined, {
+        resync: { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: true },
+      });
       expect(copy?.counts.transfers).toBe(2);
+      expect(start.mock.calls).toEqual([['tmp'], ['tmp']]);
     });
 
     it('waits for the job to stop running', async () => {
@@ -607,8 +643,12 @@ describe('WizardService', () => {
       save.mockResolvedValue(saved({}));
       start.mockResolvedValue({ executeId: 'exec-1', mountPoint: '/home/me/drive' });
 
-      await service.apply(input(), plan, { startOnLogin: true });
+      await service.apply(input(), plan, {
+        startOnLogin: true,
+        resync: { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: false },
+      });
 
+      expect(start).toHaveBeenCalledExactlyOnceWith('qr-1');
       expect(saveSetting).toHaveBeenCalledWith('general', 'start_on_startup', true);
     });
 

@@ -1,7 +1,11 @@
 //! Tauri commands for the Flow workspace Quick Run feature.
 use crate::context::AppHandle;
+use crate::rclone::backend::BackendError;
+use crate::rclone::backend::routing_transport::RoutingTransport;
+use crate::rclone::backend::transport::RcloneTransport;
 use log::{info, warn};
 use serde_json::json;
+use std::time::Duration;
 
 use crate::{
     rclone::commands::{
@@ -272,39 +276,24 @@ pub async fn stop_quick_run(
         if let Some(jobid) = job_id {
             let jobs = manager.job_cache_for(&backend.name);
             let Some(job) = jobs.get_job(jobid).await.filter(|job| {
-                job.status == JobStatus::Running
-                    && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
+                starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
             }) else {
                 continue;
             };
-            crate::rclone::commands::job::stop_job_on_backend(app.clone(), backend.clone(), jobid)
+            if job.status == JobStatus::Running {
+                crate::rclone::commands::job::stop_job_on_backend(
+                    app.clone(),
+                    backend.clone(),
+                    jobid,
+                )
                 .await?;
+            }
             if job.dry_run {
                 // job/stop requests cancellation. A wizard preview may still hold bisync's
                 // workdir lock until rclone actually finishes.
-                let transport =
-                    crate::rclone::backend::routing_transport::RoutingTransport::for_backend(
-                        app.clone(),
-                        backend.clone(),
-                    );
-                tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                    loop {
-                        let status = transport
-                            .rpc(
-                                crate::rclone::endpoints::job::STATUS,
-                                Some(&json!({"jobid": jobid})),
-                            )
-                            .await?;
-                        if status["finished"] == true {
-                            return Ok::<_, crate::rclone::backend::BackendError>(());
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    }
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))?;
+                let transport = RoutingTransport::for_backend(app.clone(), backend);
+                wait_for_dry_run_to_finish(transport.as_ref(), jobid, Duration::from_secs(30))
+                    .await?;
             }
             return Ok(());
         }
@@ -351,10 +340,43 @@ pub async fn stop_quick_run(
             }
         }
     }
+    if job_id.is_some() {
+        return Err(crate::localized_error!("backendErrors.job.lost"));
+    }
     if !stopped_any {
         warn!("No running resources found for quick run '{quick_run_id}'");
     }
     Ok(())
+}
+
+async fn wait_for_dry_run_to_finish(
+    transport: &dyn RcloneTransport,
+    jobid: u64,
+    deadline: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(deadline, async {
+        let args = json!({"jobid": jobid});
+        loop {
+            match transport
+                .rpc(crate::rclone::endpoints::job::STATUS, Some(&args))
+                .await
+            {
+                Ok(status) if status["finished"] == true => return Ok(()),
+                Ok(_) => {}
+                Err(BackendError::Rpc {
+                    status: 500,
+                    message,
+                    ..
+                }) if message.contains("job not found") => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))
 }
 
 // ── Persistence Helpers ──────────────────────────────────────────────────
@@ -447,14 +469,18 @@ pub fn delete_quick_runs_for_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rclone::backend::{BackendManager, CopySources, types::Backend};
     use crate::services::settings::schema::AppSettings;
     use crate::utils::types::remotes::OperationType;
+    use crate::utils::types::state::RcloneState;
     use serde_json::json;
+    use std::sync::Arc;
     use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn stopping_a_missing_preset_does_not_cancel_an_unrelated_job_with_the_same_id() {
-        use crate::rclone::backend::BackendManager;
         let app = AppHandle::default();
         app.manage(BackendManager::new());
         let manager = app.state::<BackendManager>();
@@ -465,10 +491,100 @@ mod tests {
 
         // There is no settings manager: a deleted preset's definition must not
         // be needed to locate (or rule out) its existing runtime resources.
-        stop_quick_run(app.clone(), "deleted-preset".into(), Some(7))
+        let error = stop_quick_run(app.clone(), "deleted-preset".into(), Some(7))
+            .await
+            .unwrap_err();
+        assert_eq!(error, crate::localized_error!("backendErrors.job.lost"));
+        assert_eq!(jobs.get_job(7).await.unwrap().status, JobStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn exact_dry_run_stop_polls_rclone_even_after_the_cache_marks_it_stopped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            Backend::new_remote("NAS", "127.0.0.1", listener.local_addr().unwrap().port());
+        let (_directory, settings) = test_manager();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend.clone(), CopySources::default())
             .await
             .unwrap();
-        assert_eq!(jobs.get_job(7).await.unwrap().status, JobStatus::Running);
+        let jobs = manager.job_cache_for(&backend.name);
+        let metadata = JobMetadata::new("drive", JobType::Bisync, vec!["/a".into()], "drive:a")
+            .with_dry_run(true)
+            .with_starter(Some(Starter::quick_run("preview", "Preview", None)));
+        jobs.create_job(7, metadata, backend.name.clone(), None)
+            .await;
+        let app = AppHandle::default();
+        app.manage(manager);
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let server = crate::utils::spawn(async move {
+            for (path, status, body) in [
+                ("/job/stop", "200 OK", "{}"),
+                ("/job/status", "200 OK", r#"{"finished":false}"#),
+                (
+                    "/job/status",
+                    "200 OK",
+                    r#"{"finished":true,"success":false}"#,
+                ),
+                (
+                    "/job/status",
+                    "500 Internal Server Error",
+                    r#"{"error":"job not found"}"#,
+                ),
+                (
+                    "/job/status",
+                    "500 Internal Server Error",
+                    r#"{"error":"backend unavailable"}"#,
+                ),
+                ("/job/status", "200 OK", r#"{"finished":false}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                }
+                assert_eq!(
+                    String::from_utf8_lossy(&request).split_whitespace().nth(1),
+                    Some(path)
+                );
+                stream.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+            listener
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stop_quick_run(app.clone(), "preview".into(), Some(7))
+                .await
+                .unwrap();
+            assert_eq!(jobs.get_job(7).await.unwrap().status, JobStatus::Stopped);
+            stop_quick_run(app.clone(), "preview".into(), Some(7))
+                .await
+                .unwrap();
+            let lost = crate::localized_error!("backendErrors.job.lost");
+            assert_eq!(
+                stop_quick_run(app.clone(), "preview".into(), Some(7))
+                    .await
+                    .unwrap_err(),
+                lost
+            );
+            let transport = RoutingTransport::for_backend(app, backend);
+            assert_eq!(
+                wait_for_dry_run_to_finish(transport.as_ref(), 7, Duration::from_secs(1))
+                    .await
+                    .unwrap_err(),
+                lost
+            );
+            drop(server.await.unwrap());
+        })
+        .await
+        .unwrap();
     }
 
     fn test_manager() -> (TempDir, AppSettingsManager) {

@@ -217,7 +217,7 @@ describe('AppDetailComponent', () => {
     fixture.componentRef.setInput('remoteSettings', { mountConfigs: {} });
   });
 
-  it.each(['confirm', 'cancel', 'backend change', 'quick run change'])(
+  it.each(['confirm', 'quick run confirm', 'cancel', 'backend change', 'quick run change'])(
     'emits the captured one-time resync only after a valid confirmation (%s)',
     action => {
       const rclone = {
@@ -231,7 +231,7 @@ describe('AppDetailComponent', () => {
       fixture.componentRef.setInput('remoteSettings', {
         bisyncConfigs: { Default: { app: {}, rclone } },
       });
-      if (action === 'quick run change') {
+      if (action.startsWith('quick run')) {
         fixture.componentRef.setInput('mode', 'quickRun');
         fixture.componentRef.setInput('quickRun', {
           id: 'qr-a',
@@ -270,12 +270,13 @@ describe('AppDetailComponent', () => {
       closed.complete();
 
       expect(events).toEqual(
-        action === 'confirm'
+        action === 'confirm' || action === 'quick run confirm'
           ? [
               {
                 type: 'bisync',
-                remoteName: 'test-remote',
-                profileName: 'Default',
+                ...(action === 'confirm'
+                  ? { remoteName: 'test-remote', profileName: 'Default' }
+                  : { remoteName: 'drive', profileName: 'First', quickRunId: 'qr-a' }),
                 resync: {
                   backendName: 'Local',
                   path1: '/local/$(os)',

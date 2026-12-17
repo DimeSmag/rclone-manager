@@ -24,6 +24,7 @@ import {
   WizardApplyResult,
   SetupIdentity,
   WizardEnvironment,
+  WizardPreviewError,
   WizardService,
 } from 'src/app/services/flow/wizard.service';
 import { ModalService, WizardModalOptions, WizardResume } from 'src/app/services/ui/modal.service';
@@ -99,7 +100,7 @@ type PreviewState =
   | { readonly state: 'running'; readonly executeId?: string }
   | { readonly state: 'cancelling' }
   | { readonly state: 'done'; readonly result: PreviewResult }
-  | { readonly state: 'failed'; readonly cleanupError?: string };
+  | { readonly state: 'failed'; readonly error?: WizardPreviewError };
 
 /** The order the review lists effects in: what can lose files, then what is new, then what is safe. */
 const EFFECT_RANK: Readonly<Record<EffectTone, number>> = { warn: 0, info: 1, safe: 2 };
@@ -527,13 +528,14 @@ export class WizardState {
   );
   private previewAbort?: AbortController;
   private previewTask?: Promise<void>;
+  private closed = false;
   readonly preview = signal<PreviewState>({ state: 'idle' });
   readonly previewBlocksStart = computed(() => {
     const state = this.preview();
     return (
       state.state === 'running' ||
       state.state === 'cancelling' ||
-      (state.state === 'failed' && !!state.cleanupError)
+      (state.state === 'failed' && !!state.error)
     );
   });
   readonly previewResult = computed(() => {
@@ -634,6 +636,7 @@ export class WizardState {
       }
     });
     inject(DestroyRef).onDestroy(() => {
+      this.closed = true;
       this.previewAbort?.abort();
       while (this.layers.length) this.layers.pop()?.();
       clearTimeout(this.portTimer);
@@ -1172,18 +1175,7 @@ export class WizardState {
         else if (result) next = { state: 'done', result };
       })
       .catch(error => {
-        console.error('[Wizard] The dry run failed:', error);
-        const cleanupError =
-          error instanceof Error && error.message === 'modals.bisyncResync.previewCleanupFailed'
-            ? error.message
-            : controller.signal.aborted
-              ? 'modals.bisyncResync.previewCancelFailed'
-              : undefined;
-        if (cleanupError) {
-          next = { state: 'failed', cleanupError };
-          if (this.step() !== 'review')
-            this.notifications.showError(this.translate.instant(cleanupError));
-        }
+        next = this.previewFailure(error);
       })
       .finally(() => {
         this.previewAbort = undefined;
@@ -1202,6 +1194,27 @@ export class WizardState {
     this.preview.set({ state: 'cancelling' });
     this.previewAbort.abort();
     await this.previewTask;
+  }
+
+  async recoverPreview(): Promise<void> {
+    const state = this.preview();
+    if (state.state !== 'failed' || !state.error?.recover) return;
+    this.preview.set({ state: 'cancelling' });
+    try {
+      await state.error.recover();
+      this.preview.set({ state: 'idle' });
+    } catch (error) {
+      this.preview.set(this.previewFailure(error));
+    }
+  }
+
+  private previewFailure(error: unknown): PreviewState {
+    console.error('[Wizard] The dry run failed:', error);
+    if (!(error instanceof WizardPreviewError)) return { state: 'failed' };
+    if (this.closed || this.step() !== 'review' || this.settingsOpen()) {
+      this.notifications.showError(this.translate.instant(error.message));
+    }
+    return { state: 'failed', error };
   }
 
   async apply(): Promise<void> {
@@ -1409,6 +1422,7 @@ export class WizardState {
   }
 
   close(): void {
+    this.closed = true;
     this.previewAbort?.abort();
     this.dialogRef.close();
   }

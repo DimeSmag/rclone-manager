@@ -470,6 +470,70 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn old_bisync_profiles_are_normalized_on_read_and_saved_without_resync() {
+        use crate::services::automation::{engine::AutomationScheduler, watcher::WatcherManager};
+        use crate::utils::types::remotes::RemoteSettings;
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("bisync-profiles", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<crate::services::settings::schema::AppSettings>()
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::new(SUB_REMOTES)
+                        .with_profiles()
+                        .with_no_cache()
+                        .with_migrator(migrate_to_multi_profile),
+                )
+                .build()
+                .unwrap();
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(crate::rclone::backend::BackendManager::new());
+        app.manage(AutomationsCache::new());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+        let settings = app.state::<AppSettingsManager>();
+        let remotes = settings.sub_settings(SUB_REMOTES).unwrap();
+        let path = remotes.directory().unwrap().join("drive.json");
+        for (original, config) in [
+            (
+                json!({"name": "drive", "bisyncConfig": {
+                    "name": "Daily", "source": "/a", "dest": "drive:a",
+                    "options": {"resync": true, "resync_mode": " NEWER ", "Transfers": 4},
+                    "_config": {"resyncMode": "older", "Transfers": 2, "Checkers": 8}
+                }}),
+                json!({"Transfers": 4, "Checkers": 8}),
+            ),
+            (
+                json!({"name": "drive", "bisyncConfigs": {"Daily": {
+                    "app": {}, "rclone": {"path1": "/a", "path2": "drive:a", "resync": true,
+                        "_config": {"resyncMode": " NEWER ", "Checkers": 8}}
+                }}}),
+                json!({"Checkers": 8}),
+            ),
+        ] {
+            remotes.set("drive", &original).unwrap();
+            let mut read =
+                serde_json::to_value(RemoteSettings::load(&settings, "drive").unwrap()).unwrap();
+            let expected = json!({"path1": "/a", "path2": "drive:a", "resyncMode": "newer", "_config": config});
+            assert_eq!(read["bisyncConfigs"]["Daily"]["rclone"], expected);
+
+            read["bisyncConfigs"]["Daily"]["rclone"]["--resync"] = json!(false);
+            read["bisyncConfigs"]["Daily"]["app"]["cronEnabled"] = json!(false);
+            save_remote_settings(app.clone(), "drive".into(), read, None)
+                .await
+                .unwrap();
+            let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(stored["bisyncConfigs"]["Daily"]["rclone"], expected);
+            assert_eq!(
+                stored["bisyncConfigs"]["Daily"]["app"]["cronEnabled"],
+                false
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_cron_and_dangling_profiles_do_not_overwrite_saved_settings() {
         use crate::rclone::backend::BackendManager;
         let directory = tempfile::tempdir().unwrap();

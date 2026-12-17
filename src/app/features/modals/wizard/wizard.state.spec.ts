@@ -8,7 +8,11 @@ import { BackendTranslationService } from 'src/app/services/i18n/backend-transla
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WizardState } from './wizard.state';
 import { NavigationDispatcherService } from 'src/app/services/ui/navigation-dispatcher.service';
-import { WizardEnvironment, WizardService } from 'src/app/services/flow/wizard.service';
+import {
+  WizardEnvironment,
+  WizardPreviewError,
+  WizardService,
+} from 'src/app/services/flow/wizard.service';
 import { RemoteFacadeService } from 'src/app/services/facade/remote-facade.service';
 import { QuickRunService } from 'src/app/services/flow/quick-run.service';
 import { ModalService } from 'src/app/services/ui/modal.service';
@@ -32,6 +36,8 @@ const ENV: WizardEnvironment = {
 
 describe('WizardState', () => {
   const close = vi.fn();
+  const showError = vi.fn();
+  const activeBackend = signal('Local');
   const mountPluginMissing = signal(false);
   const mountPluginCheckSkipped = signal(false);
   const wizard = {
@@ -84,7 +90,7 @@ describe('WizardState', () => {
           provide: WizardService,
           useValue: { ...wizard, mountPluginMissing, mountPluginCheckSkipped },
         },
-        { provide: BackendService, useValue: { activeBackend: signal('Local') } },
+        { provide: BackendService, useValue: { activeBackend } },
         { provide: RemoteFacadeService, useValue: { openRemoteInFiles } },
         {
           provide: NavigationDispatcherService,
@@ -109,7 +115,7 @@ describe('WizardState', () => {
           useValue: { translateBackendMessage: (e: unknown): string => `translated:${String(e)}` },
         },
         { provide: IconService, useValue: { getIconName: (n: string): string => n } },
-        { provide: NotificationService, useValue: { showError: vi.fn(), confirmModal } },
+        { provide: NotificationService, useValue: { showError, confirmModal } },
         {
           provide: NavigationHistoryService,
           useValue: {
@@ -151,6 +157,8 @@ describe('WizardState', () => {
     mountPluginMissing.set(false);
     mountPluginCheckSkipped.set(false);
     close.mockReset();
+    showError.mockReset();
+    activeBackend.set('Local');
     openRemoteInFiles.mockReset();
     openQuickRunEditor.mockReset();
     openRemoteConfig.mockReset();
@@ -1063,6 +1071,128 @@ describe('WizardState', () => {
     expect(component.initialResyncMode()).toBe('newer');
   });
 
+  it.each(['remote', 'where', 'goal', 'start over'])(
+    'resets the resync mode after returning to %s',
+    async route => {
+      const component = await create();
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      toReview(component);
+      component.setInitialResyncMode('newer');
+
+      if (route === 'remote') component.selectRemote('onedrive');
+      if (route === 'where') {
+        component.back();
+        component.back();
+        expect(component.step()).toBe('where');
+      }
+      if (route === 'goal') component.chooseGoal('download');
+      if (route === 'start over') component.startOver();
+      expect(component.initialResyncMode()).toBe('path1');
+    }
+  );
+
+  it.each(['back', 'backend', 'close'])(
+    'cancels preview and ignores its late result on %s',
+    async action => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      let finish!: (result: { groups: [] }) => void;
+      wizard.preview.mockReturnValue(new Promise(resolve => (finish = resolve)));
+      const running = component.runPreview();
+
+      if (action === 'back') component.back();
+      if (action === 'backend') {
+        activeBackend.set('NAS');
+        TestBed.tick();
+        expect(component.reviewTargetChanged()).toBe(true);
+      }
+      if (action === 'close') {
+        component.close();
+        expect(close).toHaveBeenCalledTimes(1);
+      }
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      finish({ groups: [] });
+      await running;
+      expect(component.previewResult()).toBeNull();
+      if (action === 'backend') {
+        await component.runPreview();
+        await component.apply();
+        expect(wizard.preview).toHaveBeenCalledTimes(1);
+        expect(wizard.apply).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each(['previewCancelFailed', 'previewCleanupFailed'] as const)(
+    'allows recovery after %s and waits for it before starting again',
+    async key => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      let rejectPreview!: (error: Error) => void;
+      let finishRecovery!: () => void;
+      const recover = vi.fn(() => new Promise<void>(resolve => (finishRecovery = resolve)));
+      wizard.preview
+        .mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)))
+        .mockResolvedValue(null);
+      const running = component.runPreview();
+      if (key === 'previewCancelFailed') component.back();
+      const message = `modals.bisyncResync.${key}` as const;
+      rejectPreview(new WizardPreviewError(message, recover));
+      await running;
+      if (key === 'previewCancelFailed') {
+        expect(showError).toHaveBeenCalledExactlyOnceWith(message);
+        component.toReview();
+      } else {
+        expect(showError).not.toHaveBeenCalled();
+      }
+      expect(component.previewBlocksStart()).toBe(true);
+      const recovering = component.recoverPreview();
+      await component.runPreview();
+      await component.apply();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      finishRecovery();
+      await recovering;
+      expect(component.preview()).toEqual({ state: 'idle' });
+      await component.runPreview();
+      expect(wizard.preview).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('passes the confirmed Review mode and paths to the first live bisync', async () => {
+    const component = await create();
+    component.chooseGoal('devices');
+    await settle();
+    component.chooseHomeFolder('Notes');
+    toReview(component);
+    component.setInitialResyncMode('larger');
+    wizard.apply.mockResolvedValue(null);
+    await component.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        config: expect.objectContaining({
+          rclone: { path1: '/home/me/Notes', path2: 'drive:Notes' },
+        }),
+      }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({
+        resync: {
+          backendName: 'Local',
+          path1: '/home/me/Notes',
+          path2: 'drive:Notes',
+          dryRun: false,
+          mode: 'larger',
+        },
+      })
+    );
+  });
+
   it('sets the mount up, turns on start with the system and lands on done', async () => {
     const component = await create();
     component.chooseGoal('access');
@@ -1081,7 +1211,7 @@ describe('WizardState', () => {
     expect(wizard.apply).toHaveBeenCalledWith(
       expect.objectContaining({ operationType: 'mount' }),
       expect.objectContaining({ flow: 'stream' }),
-      expect.objectContaining({ startOnLogin: true })
+      expect.objectContaining({ startOnLogin: true, resync: undefined })
     );
     expect(component.step()).toBe('done');
     expect(component.doneKey()).toBe('stream');

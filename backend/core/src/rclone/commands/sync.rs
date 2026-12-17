@@ -1459,6 +1459,16 @@ mod batch_tests {
             resync: Some(request.clone()),
             ..params
         };
+        let different_backend = ProfileParams {
+            backend_name: Some("NAS".into()),
+            ..confirmed.clone()
+        };
+        assert_eq!(
+            start_profile_batch(runner.app.clone(), OperationType::Bisync, different_backend)
+                .await
+                .unwrap_err(),
+            invalid_option("resync")
+        );
         assert!(
             start_profile_batch(runner.app.clone(), OperationType::Sync, confirmed.clone())
                 .await
@@ -1564,6 +1574,133 @@ mod batch_tests {
             assert_eq!(body["conflictResolve"], "none");
             assert_eq!(body["_config"], json!({"Transfers": 4}));
             assert_eq!(body["_filter"], json!({"IncludeRule": ["*.txt"]}));
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_run_and_workflow_nodes_submit_bisync_with_only_explicit_resync() {
+        use crate::rclone::backend::CopySources;
+        use crate::services::automation::runtime::WorkflowSnapshot;
+        use crate::services::flow::{
+            quick_run::{commands::start_quick_run, types::QuickRun},
+            workflow::{
+                engine::{
+                    RunContext,
+                    nodes::jobs::{quick_run_node, transfer_node},
+                },
+                types::WorkflowNode,
+            },
+        };
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+        use crate::utils::types::remotes::BisyncResyncMode;
+
+        for entry in [
+            "quick run resync",
+            "quick run start",
+            "quick run node",
+            "bisync node",
+        ] {
+            let mut runner = BatchBackend::new(vec![("folder", Ok(true))], true).await;
+            let directory = tempfile::tempdir().unwrap();
+            let settings: AppSettingsManager =
+                rcman::SettingsManager::builder("bisync-entry", "1.0.0")
+                    .with_config_dir(directory.path())
+                    .with_schema::<AppSettings>()
+                    .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("backend").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                    )
+                    .build()
+                    .unwrap();
+            let manager = runner.app.state::<BackendManager>();
+            manager
+                .add(&settings, runner.backend.clone(), CopySources::default())
+                .await
+                .unwrap();
+            manager
+                .switch_to(&settings, &runner.backend.name)
+                .await
+                .unwrap();
+            let config = json!({"rclone": {"path1": "drive:folder", "path2": "/target",
+                "resync": true, "_config": {"resyncMode": "newer"}
+            }});
+            let preset = QuickRun {
+                id: "daily".into(),
+                name: "Daily".into(),
+                description: None,
+                remote_name: "drive".into(),
+                operation_type: OperationType::Bisync,
+                config: config.clone(),
+            };
+            settings
+                .sub_settings("quick_runs")
+                .unwrap()
+                .set("daily", &preset)
+                .unwrap();
+            runner.app.manage(settings);
+
+            let explicit = entry == "quick run resync";
+            let result = if entry.starts_with("quick run ") && entry != "quick run node" {
+                let resync = explicit.then(|| BisyncResyncOptions {
+                    backend_name: runner.backend.name.clone(),
+                    path1: "drive:folder".into(),
+                    path2: "/target".into(),
+                    dry_run: false,
+                    mode: Some(BisyncResyncMode::Path1),
+                });
+                start_quick_run(runner.app.clone(), "daily".into(), resync)
+                    .await
+                    .map(|_| ())
+            } else {
+                let ctx = RunContext {
+                    app: runner.app.clone(),
+                    backend: runner.backend.clone(),
+                    snapshot: Arc::new(WorkflowSnapshot {
+                        definition: Default::default(),
+                        quick_runs: HashMap::from([("daily".into(), preset)]),
+                        quick_run_names: HashMap::new(),
+                    }),
+                    cancel: Default::default(),
+                    active_jobs: Default::default(),
+                    node_results: Default::default(),
+                    run_id: "run".into(),
+                    dry_run: false,
+                    ancestors: vec![],
+                };
+                let node = WorkflowNode::default();
+                if entry == "quick run node" {
+                    quick_run_node(&ctx, &node, &json!({"quickRunId": "daily"}))
+                        .await
+                        .map(|_| ())
+                } else {
+                    transfer_node(
+                        &ctx,
+                        &node,
+                        &json!({"remoteName": "drive", "config": config}),
+                        OperationType::Bisync,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            assert!(result.unwrap_err().contains("batch captured"), "{entry}");
+            let requests = runner.requests().await;
+            assert_eq!(requests[1].0, "/job/batch");
+            let input = &requests[1].1["inputs"][0];
+            if explicit {
+                assert_eq!(input["resync"], true);
+                assert_eq!(input["resyncMode"], "path1");
+            } else {
+                assert!(input.get("resync").is_none(), "{entry}");
+                assert!(input.get("resyncMode").is_none(), "{entry}");
+            }
+            assert!(input["_config"].get("resyncMode").is_none(), "{entry}");
         }
     }
 
@@ -2567,6 +2704,12 @@ mod tests {
         );
         params.resync.as_mut().unwrap().mode = Some(BisyncResyncMode::Older);
         assert_eq!(params.to_rclone_body(false).unwrap()["resyncMode"], "older");
+        params.transfer_type = OperationType::Copy;
+        assert_eq!(
+            params.to_rclone_body(false).unwrap_err(),
+            invalid_option("resync")
+        );
+        params.transfer_type = OperationType::Bisync;
         params.resync = None;
         assert!(
             params

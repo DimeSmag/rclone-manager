@@ -1,6 +1,6 @@
 import { Injectable, Injector, inject } from '@angular/core';
 import { toObservable } from '@angular/core/rxjs-interop';
-import { filter, firstValueFrom, map, skipWhile, timeout } from 'rxjs';
+import { EMPTY, filter, firstValueFrom, fromEvent, map, skipWhile, takeUntil, timeout } from 'rxjs';
 import {
   BATCH_OP_LABELS,
   BisyncResyncOptions,
@@ -55,6 +55,15 @@ import {
 export interface WizardRemote {
   readonly name: string;
   readonly type: string;
+}
+
+export class WizardPreviewError extends Error {
+  constructor(
+    key: 'modals.bisyncResync.previewCancelFailed' | 'modals.bisyncResync.previewCleanupFailed',
+    readonly recover?: () => Promise<void>
+  ) {
+    super(key);
+  }
 }
 
 /** Where the wizard runs, which decides the words it uses and the options it offers. */
@@ -340,14 +349,24 @@ export class WizardService extends TauriBaseService {
   ): Promise<PreviewResult | null> {
     const { signal, resync } = options;
     if (signal?.aborted) return null;
-    if (
-      input.operationType === 'bisync' &&
-      (!resync || resync.backendName !== this.backend.activeBackend())
-    ) {
+    const backendName = this.backend.activeBackend();
+    if (input.operationType === 'bisync' && (!resync || resync.backendName !== backendName)) {
       throw new Error('backendErrors.operations.bisyncTargetChanged');
     }
     const saved = await this.quickRuns.save({ ...asDryRun(input), name: previewName });
     if (!saved) return null;
+    let cleanupPending = true;
+    const removePreview = async (): Promise<void> => {
+      if (!cleanupPending) return;
+      if (
+        backendName !== this.backend.activeBackend() ||
+        !(await this.quickRuns.remove(saved.id))
+      ) {
+        throw new WizardPreviewError('modals.bisyncResync.previewCleanupFailed', removePreview);
+      }
+      cleanupPending = false;
+    };
+    let cancellationError: WizardPreviewError | undefined;
     try {
       if (signal?.aborted) return null;
       const execution =
@@ -355,35 +374,35 @@ export class WizardService extends TauriBaseService {
           ? await this.quickRuns.start(saved.id, { ...resync, dryRun: true })
           : await this.quickRuns.start(saved.id);
       if (!execution) {
-        if (signal?.aborted) throw new Error('modals.bisyncResync.previewCancelFailed');
+        if (signal?.aborted) {
+          cancellationError = new WizardPreviewError('modals.bisyncResync.previewCancelFailed');
+        }
         return null;
       }
+      const { jobId, executeId } = execution;
+      const stop = (): Promise<boolean> =>
+        jobId === undefined
+          ? Promise.resolve(false)
+          : this.quickRuns.stop(saved.id, jobId).catch(() => false);
+      const recover = async (): Promise<void> => {
+        if (!(await stop()))
+          throw new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover);
+        await removePreview();
+      };
       let stopped: Promise<boolean> | undefined;
       const cancel = (): void => {
-        stopped ??= (
-          execution.jobId === undefined
-            ? Promise.resolve(false)
-            : this.quickRuns.stop(saved.id, execution.jobId).catch(() => false)
-        ).then(ok => {
-          if (!ok) {
-            this.notificationService.showError(
-              this.translate.instant('modals.bisyncResync.previewCancelFailed')
-            );
-          }
-          return ok;
-        });
+        stopped ??= stop();
       };
       signal?.addEventListener('abort', cancel, { once: true });
       try {
-        if (signal?.aborted) cancel();
-        else onStarted?.(execution.executeId);
-        const job = await this.waitForJob(execution.executeId);
         if (signal?.aborted) {
-          if (!(await stopped) || job.status === JOB_STATUS.Failed) {
-            throw new Error('modals.bisyncResync.previewCancelFailed');
-          }
+          cancel();
           return null;
         }
+        onStarted?.(executeId);
+        if (signal?.aborted) return null;
+        const job = await this.waitForJob(executeId, signal);
+        if (signal?.aborted) return null;
         if (job.status !== JOB_STATUS.Completed) throw new Error(job.error || job.stats.lastError);
         const report = FILE_REPORT_OPERATIONS.has(input.operationType)
           ? await this.jobs.getJobReport(job.jobid).catch(() => null)
@@ -391,20 +410,21 @@ export class WizardService extends TauriBaseService {
         const stats = await this.jobs.getJobStats(job.jobid, job.execute_id).catch(() => null);
         return buildPreview(input.operationType, { ...job.stats, ...stats }, report);
       } catch (error) {
-        if (signal?.aborted)
-          throw new Error('modals.bisyncResync.previewCancelFailed', { cause: error });
+        if (signal?.aborted) return null;
         throw error;
       } finally {
         signal?.removeEventListener('abort', cancel);
-        await stopped;
+        if (stopped && !(await stopped)) {
+          cancellationError = new WizardPreviewError(
+            'modals.bisyncResync.previewCancelFailed',
+            jobId === undefined ? undefined : recover
+          );
+        }
       }
     } finally {
-      const sameBackend = !resync || resync.backendName === this.backend.activeBackend();
-      await (sameBackend ? this.quickRuns.remove(saved.id) : Promise.resolve(false)).then(
-        removed => {
-          if (!removed) throw new Error('modals.bisyncResync.previewCleanupFailed');
-        }
-      );
+      await removePreview().finally(() => {
+        if (cancellationError) throw cancellationError;
+      });
     }
   }
 
@@ -675,7 +695,7 @@ export class WizardService extends TauriBaseService {
    * up in the list or leaves it before it stopped, so that the screen waiting for it does not hang
    * and the caller's cleanup runs.
    */
-  private waitForJob(executeId: string): Promise<JobInfo> {
+  private waitForJob(executeId: string, signal?: AbortSignal): Promise<JobInfo> {
     return firstValueFrom(
       toObservable(this.jobs.jobs, { injector: this.injector }).pipe(
         map(list => list.find(job => job.execute_id === executeId)),
@@ -685,7 +705,8 @@ export class WizardService extends TauriBaseService {
           if (!job) throw new Error('The job left the list before it stopped.');
           return job;
         }),
-        filter(job => job.status !== JOB_STATUS.Running)
+        filter(job => job.status !== JOB_STATUS.Running),
+        takeUntil(signal ? fromEvent(signal, 'abort') : EMPTY)
       )
     );
   }

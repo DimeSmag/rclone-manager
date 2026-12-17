@@ -86,7 +86,6 @@ pub fn normalize_option_key(key: &str) -> Cow<'_, str> {
     }
 }
 
-/// Cleans operation-owned bisync options and keeps at most one mode preference.
 pub(crate) fn normalize_bisync_config(config: &mut Value) {
     let Some(root) = config.as_object_mut() else {
         return;
@@ -108,7 +107,6 @@ pub(crate) fn normalize_bisync_config(config: &mut Value) {
     }
 }
 
-/// Removes both RC switches, returning the preferred mode from operation options only.
 pub(crate) fn take_bisync_mode(options: &mut Map<String, Value>) -> Option<Value> {
     fn mode_rank(key: &str) -> Option<u8> {
         let normalized = normalize_option_key(key);

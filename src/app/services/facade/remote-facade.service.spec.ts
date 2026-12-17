@@ -113,6 +113,7 @@ describe('RemoteFacadeService', () => {
             jobs: signal([]),
             jobsByRemote: signal({}),
             refreshJobs: vi.fn().mockResolvedValue([]),
+            startProfileBatch: vi.fn().mockResolvedValue(7),
             getActiveJobsForRemote: vi.fn().mockReturnValue([]),
             stopJobsByGroup: vi.fn().mockResolvedValue(undefined),
           },
@@ -237,6 +238,30 @@ describe('RemoteFacadeService', () => {
     TestBed.tick();
     expect(service).toBeTruthy();
     expect(mockRemoteService.getAllRemoteConfigs).toHaveBeenCalled();
+  });
+
+  it('only forwards a confirmed profile resync and refreshes its settings on rejection', async () => {
+    const start = vi.mocked(TestBed.inject(JobManagementService).startProfileBatch);
+    vi.spyOn(service, 'getRemoteSettings').mockReturnValue({
+      bisyncConfigs: { Daily: { app: {}, rclone: { path1: '/a', path2: 'drive:a' } } },
+    });
+    const refresh = vi.spyOn(service, 'refreshAll').mockResolvedValue();
+    const params = {
+      remoteName: 'drive',
+      profileName: 'Daily',
+      source: 'dashboard',
+      noCache: true,
+    };
+    await service.startJob('drive', 'bisync', 'Daily', 'dashboard', true);
+    expect(start).toHaveBeenLastCalledWith('Bisync', params);
+    const resync = { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: false };
+    const error = new Error('Target changed');
+    start.mockRejectedValueOnce(error);
+    await expect(
+      service.startJob('drive', 'bisync', 'Daily', 'dashboard', true, resync)
+    ).rejects.toBe(error);
+    expect(start).toHaveBeenLastCalledWith('Bisync', { ...params, resync });
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('defers startup until vault status is known and unlocked', async () => {

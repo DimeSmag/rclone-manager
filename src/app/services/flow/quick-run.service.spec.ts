@@ -351,6 +351,32 @@ describe('QuickRunService', () => {
       expect(invokeSpy).toHaveBeenCalledWith('stop_quick_run', { quickRunId: 'qr-1', jobId: 42 });
     });
 
+    it('refreshes the stored Quick Runs when a confirmed resync is rejected', async () => {
+      invokeSpy.mockResolvedValueOnce([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockRejectedValueOnce(new Error('Target changed')).mockResolvedValueOnce([]);
+
+      await expect(
+        service.start('qr-1', {
+          backendName: 'Local',
+          path1: '/a',
+          path2: 'drive:a',
+          dryRun: false,
+        })
+      ).resolves.toBeNull();
+      expect(service.quickRuns()).toEqual([]);
+      expect(invokeSpy).toHaveBeenLastCalledWith('list_quick_runs');
+    });
+
+    it('leaves an exact stop failure for the wizard to report', async () => {
+      const notifications = TestBed.inject(NotificationService);
+      invokeSpy.mockRejectedValue(new Error('Could not stop'));
+      await expect(service.stop('qr-1', 42)).resolves.toBe(false);
+      expect(notifications.showError).not.toHaveBeenCalled();
+      await service.stop('qr-1');
+      expect(notifications.showError).toHaveBeenCalledTimes(1);
+    });
+
     it('start should track actionInProgress during execution', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
