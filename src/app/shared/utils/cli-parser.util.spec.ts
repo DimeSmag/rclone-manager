@@ -9,6 +9,24 @@ import {
 } from './cli-parser.util';
 
 describe('cli-parser.util', () => {
+  it.each(['--resync', '--resync=false', '-1', '-1=true'])(
+    'parses %s without consuming paths or changing negative numeric arguments',
+    flag => {
+      const result = parseCLI(
+        `rclone bisync ${flag} '/local folder' drive:path --resync-mode newer --max-delete -12 --max-backlog -1`,
+        new Set()
+      );
+      expect(result.sourcePath).toBe('/local folder');
+      expect(result.destPath).toBe('drive:path');
+      expect(result.flags.map(option => option.value)).toEqual([
+        flag.endsWith('false') ? false : true,
+        'newer',
+        '-12',
+        '-1',
+      ]);
+    }
+  );
+
   describe('tokenize', () => {
     it('splits CLI by spaces', () => {
       expect(tokenize('rclone sync source:path dest:path')).toEqual([

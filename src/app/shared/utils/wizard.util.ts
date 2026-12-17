@@ -552,8 +552,6 @@ export function buildPlanQuickRun(
     case 'twoWay':
       rclone['path1'] = targets.localPath;
       rclone['path2'] = remote;
-      // Bisync refuses to run without its listings; the first run builds them.
-      if (wizardPlan.firstRunResync) rclone['resync'] = true;
       break;
     case 'cloudToCloud':
     case 'cloudCompare':
@@ -672,13 +670,6 @@ export function asDryRun(input: QuickRunInput): QuickRunInput {
       ),
     },
   };
-}
-
-/** The config to keep once bisync's first run built its listings. */
-export function withoutResync(config: QuickRunInput['config']): QuickRunInput['config'] {
-  const rclone = { ...config.rclone };
-  delete rclone['resync'];
-  return { ...config, rclone };
 }
 
 // ── Sharing: where to connect ──────────────────────────────────────────────

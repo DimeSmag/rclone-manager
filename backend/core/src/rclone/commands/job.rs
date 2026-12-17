@@ -101,6 +101,8 @@ pub struct JobMetadata {
     /// True when the job was submitted with `DryRun: true` (no actual changes).
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(skip)]
+    pub(crate) resync: Option<crate::utils::types::remotes::BisyncResyncOptions>,
     #[serde(default)]
     pub parent_job_id: Option<u64>,
     #[serde(default)]
@@ -139,6 +141,7 @@ impl JobMetadata {
             group: None,
             no_cache: false,
             dry_run: false,
+            resync: None,
             parent_job_id: None,
             execute_id: None,
             transfer_options: None,
@@ -379,7 +382,8 @@ impl JobRequest {
     fn for_retry(endpoint: &str, payload: &Value, metadata: &JobMetadata) -> Option<Self> {
         // The original payload points at a snapshot that will be removed. Running the
         // profile again creates a fresh snapshot through the normal transfer entry point.
-        let retryable = metadata.vss_session.is_none()
+        let retryable = metadata.resync.is_none()
+            && metadata.vss_session.is_none()
             && !metadata.no_cache
             && metadata.job_type != JobType::Mount
             && matches!(metadata.starter, None | Some(Starter::Profile { .. }));
@@ -1428,6 +1432,57 @@ mod tests {
         assert_eq!(request.payload["inputs"].as_array().unwrap().len(), 3);
     }
 
+    #[tokio::test]
+    async fn bisync_resync_cannot_be_retried_after_failure_or_stop() {
+        let app = AppHandle::default();
+        app.manage(BackendManager::new());
+        let cache = selected_jobs(&app).await;
+        let batch = json!({"inputs": [{"_path": "sync/bisync", "resync": true}]});
+        let normal = JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:")
+            .with_starter(Some(Starter::profile("Daily")));
+        assert!(JobRequest::for_retry(job::BATCH, &batch, &normal).is_some());
+
+        for (jobid, dry_run) in [(1, false), (2, true)] {
+            let mut metadata = normal.clone().with_dry_run(dry_run);
+            metadata.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
+                backend_name: "Local".into(),
+                path1: "/local".into(),
+                path2: "drive:".into(),
+                dry_run,
+                mode: None,
+            });
+            let request = JobRequest::for_retry(job::BATCH, &batch, &metadata);
+            assert!(request.is_none());
+            let serialized = serde_json::to_value(&metadata).unwrap();
+            assert!(serialized.get("resync").is_none());
+            assert!(
+                serde_json::from_value::<JobMetadata>(serialized)
+                    .unwrap()
+                    .resync
+                    .is_none()
+            );
+            cache
+                .create_job(jobid, metadata, "Local".into(), None)
+                .await;
+            if dry_run {
+                cache.stop_job(jobid).await.unwrap();
+            } else {
+                cache
+                    .complete_job(jobid, false, Some("test failure".into()))
+                    .await
+                    .unwrap();
+            }
+            let info = serde_json::to_value(cache.get_job(jobid).await.unwrap()).unwrap();
+            assert_eq!(info["retryable"], false);
+            assert!(
+                retry_job(app.clone(), jobid)
+                    .await
+                    .unwrap_err()
+                    .contains("backendErrors.job.notRetryable")
+            );
+        }
+    }
+
     #[test]
     fn mounts_quick_runs_workflow_nodes_and_uncached_calls_keep_no_request() {
         let payload = json!({});
@@ -2036,6 +2091,7 @@ mod tests {
                         app.clone(),
                         crate::utils::types::remotes::OperationType::Sync,
                         crate::utils::types::remotes::ProfileParams {
+                            resync: None,
                             remote_name: "gdrive".into(),
                             profile_name: "daily".into(),
                             backend_name: Some("A".into()),

@@ -40,6 +40,7 @@ pub async fn archive_create(
         }
     }
     let params = super::sync::GenericTransferParams {
+        resync: None,
         source: source.clone(),
         dest: destination.clone(),
         rclone_config: config,

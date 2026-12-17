@@ -142,8 +142,19 @@
       </app-alert-banner>
     }
 
+    @if (state.reviewTargetChanged()) {
+      <app-alert-banner
+        severity="warning"
+        [title]="'backendErrors.operations.bisyncTargetChanged' | translate"
+      />
+    }
     @if (p.firstRunResync) {
       <app-alert-banner severity="info" [title]="'modals.wizard.review.firstRun' | translate" />
+      <strong>{{ state.reviewBackend() }}</strong>
+      <app-bisync-resync-mode
+        [mode]="state.initialResyncMode()"
+        (modeChange)="state.setInitialResyncMode($event)"
+      />
     }
 
     @if (state.offersStartOnLogin()) {
@@ -168,7 +179,12 @@
                 <p>{{ 'modals.wizard.preview.description' | translate }}</p>
               </div>
             </div>
-            <button matButton="tonal" type="button" (click)="state.runPreview()">
+            <button
+              matButton="tonal"
+              type="button"
+              [disabled]="state.previewBlocksStart() || state.reviewTargetChanged()"
+              (click)="state.runPreview()"
+            >
               {{ 'modals.wizard.preview.run' | translate }}
             </button>
           }
@@ -203,6 +219,10 @@
             <button matButton type="button" (click)="state.cancelPreview()">
               {{ 'common.cancel' | translate }}
             </button>
+          }
+          @case ('cancelling') {
+            <p role="status">{{ 'modals.bisyncResync.previewCancelling' | translate }}</p>
+            <mat-progress-bar mode="indeterminate"></mat-progress-bar>
           }
           @case ('done') {
             @if (state.previewResult(); as r) {
@@ -301,7 +321,12 @@
                   {{ 'modals.wizard.preview.errors' | translate: { count: r.counts.errors } }}
                 </p>
               }
-              <button matButton type="button" (click)="state.runPreview()">
+              <button
+                matButton
+                type="button"
+                [disabled]="state.previewBlocksStart() || state.reviewTargetChanged()"
+                (click)="state.runPreview()"
+              >
                 <mat-icon svgIcon="refresh"></mat-icon>
                 {{ 'modals.wizard.preview.again' | translate }}
               </button>
@@ -310,9 +335,15 @@
           @case ('failed') {
             <app-alert-banner
               severity="warning"
-              [title]="'modals.wizard.preview.failed' | translate"
+              [title]="pv.cleanupError ?? 'modals.wizard.preview.failed' | translate"
             >
-              <button bannerAction matButton="outlined" type="button" (click)="state.runPreview()">
+              <button
+                bannerAction
+                matButton="outlined"
+                type="button"
+                [disabled]="state.previewBlocksStart() || state.reviewTargetChanged()"
+                (click)="state.runPreview()"
+              >
                 <mat-icon svgIcon="refresh"></mat-icon>
                 {{ 'modals.wizard.preview.again' | translate }}
               </button>

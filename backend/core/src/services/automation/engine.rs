@@ -531,6 +531,7 @@ async fn run_profile(
     if !transfer_type.is_transfer() {
         drop(selection.take());
         let params = ProfileParams {
+            resync: None,
             remote_name: automation.remote_name.clone(),
             profile_name: automation.profile_name.clone(),
             backend_name: Some(automation.backend_name.clone()),
@@ -566,6 +567,7 @@ async fn run_profile(
         _ => None,
     };
     let params = ProfileParams {
+        resync: None,
         remote_name: automation.remote_name.clone(),
         profile_name: automation.profile_name.clone(),
         backend_name: Some(automation.backend_name.clone()),

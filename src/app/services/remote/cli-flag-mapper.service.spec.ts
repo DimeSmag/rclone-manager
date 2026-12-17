@@ -57,6 +57,29 @@ describe('CliFlagMapperService', () => {
     expect(service).toBeTruthy();
   });
 
+  it('only imports the bisync mode preference even when an old flag definition is present', () => {
+    const table = service.buildLookupTable(
+      fields({
+        bisync: [
+          { Name: 'resync', FieldName: 'resync', Type: 'bool', Help: '', DefaultStr: '' },
+          { Name: 'resyncMode', FieldName: 'resyncMode', Type: 'string', Help: '', DefaultStr: '' },
+        ],
+      })
+    );
+    const parsed = cliParser.parseCLI(
+      'bisync --resync=false -1 /a drive:a --resync-mode newer',
+      new Set()
+    );
+    const result = service.classify(parsed, table);
+    expect(result.classified).toMatchObject([
+      { status: 'unknown' },
+      { status: 'unknown' },
+      { status: 'mapped', fieldName: 'resyncMode', coercedValue: 'newer' },
+    ]);
+    expect(result.sourcePath).toBe('/a');
+    expect(result.destPath).toBe('drive:a');
+  });
+
   describe('classify', () => {
     it.each<{ type: string; value: string | boolean; expected: unknown }>([
       { type: 'bool', value: true, expected: true },

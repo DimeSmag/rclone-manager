@@ -10,7 +10,7 @@ use crate::{
         job_chain::ChainMode,
         mount::{MountParams, mount_remote},
         serve::{ServeParams, start_serve},
-        sync::{lookup_dry_run, submit_transfer_batch},
+        sync::{invalid_option, lookup_dry_run, submit_transfer_batch, validate_bisync_target},
     },
     services::{
         flow::quick_run::types::{QuickRun, QuickRunInput},
@@ -21,7 +21,7 @@ use crate::{
         types::{
             jobs::{JobStatus, JobType},
             origin::Origin,
-            remotes::{OperationExecutionResult, OperationType},
+            remotes::{BisyncResyncOptions, OperationExecutionResult, OperationType},
             starter::{self, Starter, WorkflowRun},
         },
     },
@@ -58,6 +58,7 @@ fn new_record(input: QuickRunInput) -> QuickRun {
         remote_name: input.remote_name,
         config: input.config,
     }
+    .with_current_options()
 }
 
 /// Drops the cached snapshot of a quick run and re-reads the automations after it changed.
@@ -90,6 +91,7 @@ pub async fn update_quick_run(
     existing.operation_type = quick_run.operation_type;
     existing.remote_name = quick_run.remote_name;
     existing.config = quick_run.config;
+    let existing = existing.with_current_options();
 
     save_quick_run(&manager, &existing)?;
     quick_run_changed(&app, &existing.id).await?;
@@ -108,11 +110,21 @@ pub async fn delete_quick_run(app: AppHandle, quick_run_id: String) -> Result<()
 pub async fn start_quick_run(
     app: AppHandle,
     quick_run_id: String,
+    resync: Option<BisyncResyncOptions>,
 ) -> Result<OperationExecutionResult, String> {
-    let backend = app
-        .state::<crate::rclone::backend::BackendManager>()
-        .get_active()
-        .await;
+    let manager = app.state::<crate::rclone::backend::BackendManager>();
+    if let Some(resync) = resync {
+        let (backend, qr) = {
+            let _selection = manager.switch_lock.lock().await;
+            let backend = manager
+                .get_active_checked(Some(&resync.backend_name))
+                .await?;
+            let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
+            (backend, qr)
+        };
+        return start_quick_run_snapshot(app, backend, qr, None, None, Some(resync)).await;
+    }
+    let backend = manager.get_active().await;
     start_quick_run_on_backend(app, backend, quick_run_id, None).await
 }
 
@@ -123,7 +135,7 @@ pub(crate) async fn start_quick_run_on_backend(
     execute_id: Option<String>,
 ) -> Result<OperationExecutionResult, String> {
     let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
-    start_quick_run_snapshot(app, backend, qr, None, execute_id).await
+    start_quick_run_snapshot(app, backend, qr, None, execute_id, None).await
 }
 
 pub(crate) async fn start_quick_run_snapshot(
@@ -132,7 +144,11 @@ pub(crate) async fn start_quick_run_snapshot(
     qr: QuickRun,
     workflow_run: Option<WorkflowRun>,
     execute_id: Option<String>,
+    resync: Option<BisyncResyncOptions>,
 ) -> Result<OperationExecutionResult, String> {
+    if resync.is_some() && (qr.operation_type != OperationType::Bisync || workflow_run.is_some()) {
+        return Err(invalid_option("resync"));
+    }
     info!("Starting quick run: {}", qr.id);
     let starter = Starter::quick_run(qr.id.clone(), qr.name.clone(), workflow_run);
     let origin = Origin::of_work(None, Some(&starter));
@@ -195,6 +211,9 @@ pub(crate) async fn start_quick_run_snapshot(
         common.backend_options.as_ref(),
         qr.operation_type,
     );
+    if let Some(request) = &resync {
+        validate_bisync_target(request, &common, dry_run)?;
+    }
 
     let target_pairs: Vec<(String, String)> = common
         .source
@@ -208,7 +227,7 @@ pub(crate) async fn start_quick_run_snapshot(
     } else {
         ChainMode::Background
     };
-    let metadata = JobMetadata::new(
+    let mut metadata = JobMetadata::new(
         qr.remote_name.clone(),
         qr.operation_type.as_job_type().unwrap_or(JobType::Sync),
         common.source.clone(),
@@ -217,6 +236,7 @@ pub(crate) async fn start_quick_run_snapshot(
     .with_starter(Some(starter.clone()))
     .with_dry_run(dry_run)
     .with_execute_id(Some(execute_id.clone()));
+    metadata.resync = resync;
 
     let job_id = submit_transfer_batch(
         app.clone(),
@@ -249,6 +269,45 @@ pub async fn stop_quick_run(
         let Some(backend) = manager.get(&info.name).await else {
             continue;
         };
+        if let Some(jobid) = job_id {
+            let jobs = manager.job_cache_for(&backend.name);
+            let Some(job) = jobs.get_job(jobid).await.filter(|job| {
+                job.status == JobStatus::Running
+                    && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
+            }) else {
+                continue;
+            };
+            crate::rclone::commands::job::stop_job_on_backend(app.clone(), backend.clone(), jobid)
+                .await?;
+            if job.dry_run {
+                // job/stop requests cancellation. A wizard preview may still hold bisync's
+                // workdir lock until rclone actually finishes.
+                let transport =
+                    crate::rclone::backend::routing_transport::RoutingTransport::for_backend(
+                        app.clone(),
+                        backend.clone(),
+                    );
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let status = transport
+                            .rpc(
+                                crate::rclone::endpoints::job::STATUS,
+                                Some(&json!({"jobid": jobid})),
+                            )
+                            .await?;
+                        if status["finished"] == true {
+                            return Ok::<_, crate::rclone::backend::BackendError>(());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))?;
+            }
+            return Ok(());
+        }
         let cache = manager.remote_cache_for(&backend.name);
         for mount in cache.get_mounted_remotes().await {
             if starter::quick_run_id(mount.starter.as_ref()) == Some(quick_run_id.as_str()) {
@@ -281,9 +340,7 @@ pub async fn stop_quick_run(
             }
         }
         for job in manager.job_cache_for(&backend.name).get_active_jobs().await {
-            if starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
-                && job_id.is_none_or(|id| id == job.jobid)
-            {
+            if starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str()) {
                 crate::rclone::commands::job::stop_job_on_backend(
                     app.clone(),
                     backend.clone(),
@@ -311,7 +368,7 @@ pub fn get_all_quick_runs(manager: &AppSettingsManager) -> Result<Vec<QuickRun>,
     let mut list: Vec<QuickRun> = crate::utils::json_helpers::decode_valid(values, "quick run");
     list = list
         .into_iter()
-        .map(QuickRun::with_current_dry_run)
+        .map(QuickRun::with_current_options)
         .collect();
 
     list.sort_by_cached_key(|a| a.name.to_lowercase());
@@ -327,7 +384,7 @@ pub(crate) fn get_quick_run(
         .map_err(|e| e.to_string())?;
 
     match sub.get::<QuickRun>(id) {
-        Ok(qr) => Ok(Some(qr.with_current_dry_run())),
+        Ok(qr) => Ok(Some(qr.with_current_options())),
         Err(rcman::Error::SubSettingsEntryNotFound(_)) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
@@ -452,6 +509,46 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_bisync_quick_run_is_safe_on_read_and_next_save() {
+        let (_temp_dir, manager) = test_manager();
+        let sub = manager.sub_settings(SUB_QUICK_RUNS).unwrap();
+        let input = QuickRunInput {
+            id: None,
+            name: "Daily".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({"rclone": {
+                "path1": "/folder", "path2": "drive:folder",
+                "_config": {"--Resync-Mode": " NEWER ", "Transfers": 3},
+                "options": {"resync": false},
+                "backend": {"resync": true, "fast_list": true}
+            }}),
+        };
+        let record = new_record(input.clone());
+        let legacy = QuickRun {
+            config: input.config,
+            ..record.clone()
+        };
+        sub.set(&record.id, &legacy).unwrap();
+        let read = get_quick_run(&manager, &record.id).unwrap().unwrap();
+        assert_eq!(read, record);
+        assert_eq!(get_all_quick_runs(&manager).unwrap(), vec![record.clone()]);
+        assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), legacy);
+
+        save_quick_run(&manager, &read).unwrap();
+        assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), record);
+        assert_eq!(
+            read.config,
+            json!({"rclone": {
+                "path1": "/folder", "path2": "drive:folder",
+                "resyncMode": "newer", "_config": {"Transfers": 3},
+                "backend": {"fast_list": true}
+            }})
+        );
+    }
+
+    #[test]
     fn deleting_a_remote_removes_only_its_quick_runs_with_or_without_the_colon() {
         let (_temp_dir, manager) = test_manager();
         let make = |id: &str, remote: &str| QuickRun {
@@ -568,6 +665,7 @@ mod tests {
         assert_eq!(common.rclone_config.get("dry_run").unwrap(), true);
 
         let body = crate::rclone::commands::sync::GenericTransferParams {
+            resync: None,
             source: common.source[0].clone(),
             dest: common.dest.clone(),
             rclone_config: common.rclone_config.clone(),

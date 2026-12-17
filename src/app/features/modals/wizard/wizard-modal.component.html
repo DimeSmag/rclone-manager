@@ -184,7 +184,9 @@
           <button
             matButton="filled"
             data-tone="primary"
-            [disabled]="s.blockedByMountPlugin() || s.preview().state === 'running'"
+            [disabled]="
+              s.blockedByMountPlugin() || s.previewBlocksStart() || s.reviewTargetChanged()
+            "
             (click)="s.apply()"
           >
             <mat-icon svgIcon="play"></mat-icon>

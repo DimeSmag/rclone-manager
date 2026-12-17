@@ -7,6 +7,7 @@ import {
   QuickRunInput,
   PrimaryActionType,
   OperationExecutionResult,
+  BisyncResyncOptions,
   JOB_STATUS,
   quickRunIdOf,
 } from '@app/types';
@@ -189,13 +190,15 @@ export class QuickRunService extends TauriBaseService {
   }
 
   /** Delete a quick run by id. */
-  async remove(id: string): Promise<void> {
+  async remove(id: string): Promise<boolean> {
     try {
       await this.invokeWithNotification('delete_quick_run', { quickRunId: id });
       this._quickRuns.update(list => list.filter(qr => qr.id !== id));
       if (this._selectedId() === id) this._selectedId.set(null);
+      return true;
     } catch (err) {
       console.error('[QuickRunService] delete_quick_run failed:', err);
+      return false;
     }
   }
 
@@ -241,7 +244,7 @@ export class QuickRunService extends TauriBaseService {
    * Start a quick run. Returns the execution result descriptor on success. The button stays
    * busy until the job, mount and serve stores have caught up, so it never flashes "idle".
    */
-  async start(id: string): Promise<OperationExecutionResult | null> {
+  async start(id: string, resync?: BisyncResyncOptions): Promise<OperationExecutionResult | null> {
     const qr = this._quickRuns().find(q => q.id === id);
     if (!qr) return null;
 
@@ -249,7 +252,7 @@ export class QuickRunService extends TauriBaseService {
       try {
         const result = await this.invokeWithNotification<OperationExecutionResult>(
           'start_quick_run',
-          { quickRunId: id },
+          { quickRunId: id, ...(resync ? { resync } : {}) },
           {
             successKey: 'flow.quickRun.success.started',
             successParams: { name: qr.name },
@@ -261,26 +264,31 @@ export class QuickRunService extends TauriBaseService {
         return result;
       } catch (err) {
         console.error('[QuickRunService] start_quick_run failed:', err);
+        if (resync) await this.refresh();
         return null;
       }
     });
   }
 
   /** Stop a running quick run. */
-  async stop(id: string): Promise<void> {
+  async stop(id: string): Promise<void>;
+  async stop(id: string, jobId: number): Promise<boolean>;
+  async stop(id: string, jobId?: number): Promise<boolean | void> {
     const qr = this._quickRuns().find(q => q.id === id);
-    await this.executeAction(id, 'stop', async () => {
+    return this.executeAction(id, 'stop', async () => {
       try {
         await this.invokeWithNotification(
           'stop_quick_run',
-          { quickRunId: id },
+          { quickRunId: id, ...(jobId === undefined ? {} : { jobId }) },
           {
             errorKey: 'flow.quickRun.errors.failedStop',
             errorParams: { name: qr?.name ?? id },
           }
         );
+        return jobId === undefined ? undefined : true;
       } catch (err) {
         console.error('[QuickRunService] stop_quick_run failed:', err);
+        return jobId === undefined ? undefined : false;
       } finally {
         await this.refreshOperationStates();
       }

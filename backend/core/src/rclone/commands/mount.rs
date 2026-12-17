@@ -605,6 +605,9 @@ pub async fn unmount_all_remotes(
 /// Mount a remote using a named profile
 /// Resolves all options (mount, vfs, filter, backend) from cached settings
 pub async fn mount_remote_profile(app: AppHandle, params: ProfileParams) -> Result<(), String> {
+    if params.resync.is_some() {
+        return Err(super::sync::invalid_option("resync"));
+    }
     let resolved = match crate::rclone::commands::common::resolve_profile_settings(
         &app,
         &params.remote_name,

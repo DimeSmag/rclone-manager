@@ -296,13 +296,30 @@ export interface MoveConfig {
   };
 }
 
+export const BISYNC_RESYNC_MODES = [
+  'path1',
+  'path2',
+  'newer',
+  'older',
+  'larger',
+  'smaller',
+] as const;
+export type BisyncResyncMode = (typeof BISYNC_RESYNC_MODES)[number];
+
+export interface BisyncResyncOptions {
+  backendName: string;
+  path1: string;
+  path2: string;
+  dryRun: boolean;
+  mode?: BisyncResyncMode;
+}
+
 export interface BisyncConfig {
   app: AppConfig;
   rclone: {
     path1?: string;
     path2?: string;
     dryRun?: boolean;
-    resync?: boolean;
     resyncMode?: string;
     checkAccess?: boolean;
     checkFilename?: string;

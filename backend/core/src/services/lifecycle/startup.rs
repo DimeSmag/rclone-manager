@@ -213,6 +213,7 @@ async fn spawn_auto_start_profiles(
         }
         started += 1;
         let params = ProfileParams {
+            resync: None,
             remote_name: remote_name.to_string(),
             profile_name: profile_name.clone(),
             backend_name: Some(backend_name.to_string()),

@@ -443,6 +443,9 @@ pub async fn start_serve_profile(
     app: AppHandle,
     params: ProfileParams,
 ) -> Result<ServeStartResponse, String> {
+    if params.resync.is_some() {
+        return Err(super::sync::invalid_option("resync"));
+    }
     let resolved = crate::rclone::commands::common::resolve_profile_settings(
         &app,
         &params.remote_name,

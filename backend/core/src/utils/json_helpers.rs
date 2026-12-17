@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -84,6 +84,71 @@ pub fn normalize_option_key(key: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(stripped)
     }
+}
+
+/// Cleans operation-owned bisync options and keeps at most one mode preference.
+pub(crate) fn normalize_bisync_config(config: &mut Value) {
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    let flat_mode = take_bisync_mode(root);
+    let (options, mode) =
+        if let Some(rclone) = root.get_mut("rclone").and_then(Value::as_object_mut) {
+            let mode = take_bisync_mode(rclone).or(flat_mode);
+            (rclone, mode)
+        } else {
+            (root, flat_mode)
+        };
+    if let Some(mode) = mode {
+        let mode = match mode {
+            Value::String(mode) => Value::String(mode.trim().to_ascii_lowercase()),
+            other => other,
+        };
+        options.insert("resyncMode".into(), mode);
+    }
+}
+
+/// Removes both RC switches, returning the preferred mode from operation options only.
+pub(crate) fn take_bisync_mode(options: &mut Map<String, Value>) -> Option<Value> {
+    fn mode_rank(key: &str) -> Option<u8> {
+        let normalized = normalize_option_key(key);
+        if key == "resyncMode" {
+            Some(0)
+        } else if normalized.eq_ignore_ascii_case("resyncMode") {
+            Some(1)
+        } else if normalized.eq_ignore_ascii_case("resync_mode") {
+            Some(2)
+        } else {
+            None
+        }
+    }
+
+    let key = options
+        .keys()
+        .filter_map(|key| Some((mode_rank(key)?, key)))
+        .min()
+        .map(|(_, key)| key.clone());
+    let own = key.and_then(|key| options.remove(&key));
+    options.retain(|key, _| {
+        !normalize_option_key(key).eq_ignore_ascii_case("resync") && mode_rank(key).is_none()
+    });
+
+    let mut mode = own;
+    for block in [
+        "options", "_config", "_filter", "backend", "filter", "vfs", "vfsOpt",
+    ] {
+        if let Some(nested) = options.get_mut(block).and_then(Value::as_object_mut) {
+            let len = nested.len();
+            let candidate = take_bisync_mode(nested);
+            if matches!(block, "options" | "_config") {
+                mode = mode.or(candidate);
+            }
+            if len != 0 && nested.is_empty() {
+                options.remove(block);
+            }
+        }
+    }
+    mode
 }
 
 /// Returns true if the key represents a flat option and is not a path key.
@@ -315,6 +380,66 @@ pub fn normalize_windows_path(path: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bisync_removes_active_flags_and_keeps_one_operation_preference() {
+        let mut config = json!({
+            "resyncMode": "smaller",
+            "options": {"--resync": false, "resyncMode": "older"},
+            "rclone": {
+                "--Resync": null,
+                "RESYNCMODE": "path2",
+                "resyncMode": "  NeWeR ",
+                "resync_mode": "larger",
+                "_config": {"--resync-mode": "path2", "Transfers": 2},
+                "_filter": {"RESYNC": true},
+                "backend": {"_config": {"resyncMode": "path2"}, "fast_list": true},
+                "vfs": {"_filter": {"resync": true}},
+                "runtimeRemote": {"drive": {"resync": true}},
+                "remotes": {"drive": {"resyncMode": "path1"}}
+            }
+        });
+        normalize_bisync_config(&mut config);
+        assert_eq!(
+            config,
+            json!({"rclone": {
+                "resyncMode": "newer",
+                "_config": {"Transfers": 2},
+                "backend": {"fast_list": true},
+                "runtimeRemote": {"drive": {"resync": true}},
+                "remotes": {"drive": {"resyncMode": "path1"}}
+            }})
+        );
+        let once = config.clone();
+        normalize_bisync_config(&mut config);
+        assert_eq!(config, once);
+    }
+
+    #[test]
+    fn bisync_preference_falls_back_through_legacy_blocks() {
+        for (mut input, expected) in [
+            (
+                json!({"_config": {"--resync-mode": " NEWER "}}),
+                json!("newer"),
+            ),
+            (
+                json!({"options": {"ResyncMode": " "}, "_config": {"resyncMode": "older"}}),
+                json!(""),
+            ),
+            (
+                json!({"resyncMode": "NONE", "options": {"resyncMode": "path2"}}),
+                json!("none"),
+            ),
+            (json!({"backend": {"resyncMode": "path2"}}), Value::Null),
+            (
+                json!({"filter": {"_config": {"resyncMode": "smaller"}}}),
+                Value::Null,
+            ),
+        ] {
+            normalize_bisync_config(&mut input);
+            assert_eq!(input["resyncMode"], expected);
+        }
+    }
 
     #[test]
     fn profile_options_preserve_empty_and_nested_values() {

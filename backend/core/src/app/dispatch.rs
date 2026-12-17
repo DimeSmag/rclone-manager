@@ -114,6 +114,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile_and_quick_run_payloads_reject_invalid_one_time_resync_objects() {
+        let app = AppHandle::default();
+        for invalid in [
+            json!({"mode": "path1"}),
+            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode":"none"}),
+            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode": null}),
+        ] {
+            let with_profile = json!({
+                "transferType": "bisync",
+                "params": {"remoteName":"drive", "profileName":"Daily", "resync":invalid}
+            });
+            let with_quick_run = json!({"quickRunId": "preset", "resync": invalid});
+            for (command, payload) in [
+                ("start_profile_batch", with_profile),
+                ("start_quick_run", with_quick_run),
+            ] {
+                let error = bridge_dispatch(&app, command, payload).await.unwrap_err();
+                assert!(
+                    error.as_str().is_some_and(|message| {
+                        message.contains("missing field")
+                            || message.contains("unknown variant")
+                            || message.contains("invalid type")
+                    }),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_exit_dispatch_consumes_only_the_requesting_context() {
         use crate::services::lifecycle::exit::{
             ActiveOperationsSummary, set_pending_app_exit_summary,

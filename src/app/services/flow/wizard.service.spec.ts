@@ -36,6 +36,7 @@ const input = (rclone: Record<string, unknown> = {}): QuickRunInput => ({
 const job = (status: JobInfo['status'], stats: Partial<JobInfo['stats']> = {}): JobInfo =>
   ({
     jobid: 7,
+    backend_name: 'Local',
     execute_id: 'exec-1',
     remote_name: 'drive',
     status,
@@ -114,6 +115,7 @@ describe('WizardService', () => {
     ]) {
       fn.mockReset();
     }
+    startProfileBatch.mockResolvedValue(7);
     getRemoteSettings.mockReset().mockResolvedValue({});
     remoteSettings.mockReset().mockReturnValue({});
     getDiskUsage.mockRejectedValue(new Error('about unavailable'));
@@ -125,7 +127,7 @@ describe('WizardService', () => {
     ]);
     createDirs.mockReset().mockResolvedValue(undefined);
     saveSetting.mockResolvedValue(undefined);
-    remove.mockResolvedValue(undefined);
+    remove.mockResolvedValue(true);
     stop.mockResolvedValue(undefined);
     quickRunList.set([]);
     mountedRemotes.set([]);
@@ -370,14 +372,88 @@ describe('WizardService', () => {
       expect(remove).toHaveBeenCalledWith('tmp');
     });
 
+    it('reports a temporary Quick Run that could not be removed', async () => {
+      save.mockResolvedValue({ id: 'tmp' });
+      start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+      jobs.set([job(JOB_STATUS.Completed)]);
+      remove.mockResolvedValue(false);
+
+      await expect(service.preview(input(), 'p')).rejects.toThrow(
+        'modals.bisyncResync.previewCleanupFailed'
+      );
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+    });
+
+    it('skips starting a preview cancelled before the temporary Quick Run is saved', async () => {
+      let resolveSave!: (run: QuickRun) => void;
+      save.mockReturnValue(new Promise<QuickRun>(resolve => (resolveSave = resolve)));
+      const abort = new AbortController();
+      const pending = service.preview(input(), 'p', undefined, { signal: abort.signal });
+      abort.abort();
+      resolveSave({ ...input(), id: 'tmp' });
+
+      await expect(pending).resolves.toBeNull();
+      expect(start).not.toHaveBeenCalled();
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+    });
+
+    it.each([true, false])(
+      'stops a late start and awaits its execution (stop succeeded: %s)',
+      async ok => {
+        let resolveStart!: (execution: { executeId: string; jobId: number }) => void;
+        const abort = new AbortController();
+        const onStarted = vi.fn();
+        const request = {
+          backendName: 'Local',
+          path1: '/a',
+          path2: 'drive:a',
+          dryRun: false,
+          mode: 'path2',
+        } as const;
+        const bisync: QuickRunInput = {
+          ...input(),
+          operationType: 'bisync',
+          config: { app: {}, rclone: { path1: '/a', path2: 'drive:a' } },
+        };
+        save.mockResolvedValue({ ...bisync, id: 'tmp' });
+        start.mockReturnValue(new Promise(resolve => (resolveStart = resolve)));
+        stop.mockResolvedValue(ok);
+        const pending = service.preview(bisync, 'p', onStarted, {
+          signal: abort.signal,
+          resync: request,
+        });
+        const finished = ok
+          ? expect(pending).resolves.toBeNull()
+          : expect(pending).rejects.toThrow('modals.bisyncResync.previewCancelFailed');
+
+        await vi.waitFor(() =>
+          expect(start).toHaveBeenCalledExactlyOnceWith('tmp', { ...request, dryRun: true })
+        );
+        abort.abort();
+        resolveStart({ executeId: 'exec-1', jobId: 7 });
+
+        await vi.waitFor(() => expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', 7));
+        expect(remove).not.toHaveBeenCalled();
+        expect(onStarted).not.toHaveBeenCalled();
+        expect(save.mock.calls[0][0].config.rclone).toEqual({
+          path1: '/a',
+          path2: 'drive:a',
+          dry_run: true,
+        });
+        jobs.set([job(JOB_STATUS.Stopped)]);
+        await finished;
+        expect(remove).toHaveBeenCalledExactlyOnceWith('tmp');
+      }
+    );
+
     it('reads no report for an operation that keeps none and survives a missing one', async () => {
       save.mockResolvedValue({ id: 'tmp' });
       start.mockResolvedValue({ executeId: 'exec-1' });
       jobs.set([job(JOB_STATUS.Completed, { transfers: 2 })]);
 
-      const bisync = await service.preview({ ...input(), operationType: 'bisync' }, 'p');
+      const check = await service.preview({ ...input(), operationType: 'check' }, 'p');
       expect(getJobReport).not.toHaveBeenCalled();
-      expect(bisync?.fileLevel).toBe(false);
+      expect(check?.fileLevel).toBe(false);
 
       getJobReport.mockRejectedValue(new Error('gone'));
       const copy = await service.preview({ ...input(), operationType: 'copy' }, 'p');
@@ -464,53 +540,61 @@ describe('WizardService', () => {
       expect(saveSetting).not.toHaveBeenCalled();
     });
 
-    it('drops resync after a successful first two-way run', async () => {
+    const resync = {
+      backendName: 'Local',
+      path1: '/a',
+      path2: 'drive:a',
+      dryRun: false,
+      mode: 'newer',
+    } as const;
+    const bisync: QuickRunInput = {
+      ...input(),
+      operationType: 'bisync',
+      config: { app: {}, rclone: { path1: '/a', path2: 'drive:a' } },
+    };
+
+    it.each([JOB_STATUS.Completed, JOB_STATUS.Failed, JOB_STATUS.Stopped])(
+      'saves once and sends resync only to start, with job status %s',
+      async status => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        const quickRun = { ...bisync, id: 'qr-1' };
+        save.mockResolvedValue(quickRun);
+        start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+        jobs.set([job(status)]);
+
+        const result = await service.apply(bisync, plan, { resync });
+
+        expect(save).toHaveBeenCalledExactlyOnceWith(bisync);
+        expect(start).toHaveBeenCalledExactlyOnceWith('qr-1', resync);
+        expect(result).toMatchObject({ quickRun, firstRunDone: status === JOB_STATUS.Completed });
+      }
+    );
+
+    it('keeps the saved Quick Run when the first start fails', async () => {
       const plan = resolvePlan('devices', {});
       if (!plan) throw new Error('no plan');
-      save.mockResolvedValueOnce(saved({ resync: true })).mockResolvedValueOnce(saved({}));
-      start.mockResolvedValue({ executeId: 'exec-1' });
-      jobs.set([job(JOB_STATUS.Completed)]);
+      save.mockResolvedValue({ ...bisync, id: 'qr-1' });
+      start.mockResolvedValue(null);
 
-      const result = await service.apply(input({ resync: true }), plan);
+      const result = await service.apply(bisync, plan, { resync });
 
-      expect(result?.firstRunDone).toBe(true);
-      expect(save).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          id: 'qr-1',
-          config: expect.objectContaining({
-            rclone: expect.not.objectContaining({ resync: true }),
-          }),
-        })
-      );
-    });
-
-    it('keeps resync when the first two-way run failed', async () => {
-      const plan = resolvePlan('devices', {});
-      if (!plan) throw new Error('no plan');
-      save.mockResolvedValue(saved({ resync: true }));
-      start.mockResolvedValue({ executeId: 'exec-1' });
-      jobs.set([job(JOB_STATUS.Failed)]);
-
-      const result = await service.apply(input({ resync: true }), plan);
-
-      expect(result?.firstRunDone).toBe(false);
+      expect(result).toMatchObject({ quickRun: { id: 'qr-1' }, firstRunDone: false });
       expect(save).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps resync when the job of the first two-way run is lost', async () => {
+    it('keeps the saved Quick Run when the first execution cannot be observed', async () => {
       vi.useFakeTimers();
       try {
+        save.mockResolvedValue({ ...bisync, id: 'qr-1' });
+        start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
+
         const plan = resolvePlan('devices', {});
         if (!plan) throw new Error('no plan');
-        save.mockResolvedValue(saved({ resync: true }));
-        start.mockResolvedValue({ executeId: 'exec-1' });
-        jobs.set([]);
-
-        const pending = service.apply(input({ resync: true }), plan);
+        const pending = service.apply(bisync, plan, { resync });
         await vi.advanceTimersByTimeAsync(31_000);
-        const result = await pending;
 
-        expect(result?.firstRunDone).toBe(false);
+        expect(await pending).toMatchObject({ quickRun: { id: 'qr-1' }, firstRunDone: false });
         expect(save).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();
@@ -636,27 +720,49 @@ describe('WizardService', () => {
         expect(result?.execution).toEqual({ serveAddr: '[::]:8082' });
       });
 
-      it('drops resync from the profile after a successful first two-way run', async () => {
+      it('observes only the job started by first-time setup and saves a plain profile', async () => {
         const plan = resolvePlan('devices', {});
         if (!plan) throw new Error('no plan');
-        const bisync: QuickRunInput = {
-          name: 'Drive sync',
-          operationType: 'bisync',
-          remoteName: 'drive',
-          config: { app: {}, rclone: { path1: '/a', path2: 'drive:a', resync: true } },
-        };
-        jobs.set([profileJob(JOB_STATUS.Completed, 'Drive sync')]);
-        getRemoteSettings
-          .mockResolvedValueOnce({})
-          .mockResolvedValueOnce({ drive: { bisyncConfigs: { 'Drive sync': bisync.config } } });
+        const existing = { ...profileJob(JOB_STATUS.Failed), jobid: 12, execute_id: 'older' };
+        jobs.set([existing, profileJob(JOB_STATUS.Completed)]);
+        const onStarted = vi.fn();
 
-        const result = await service.apply(bisync, plan, { destination: 'profile' });
+        const result = await service.apply(bisync, plan, {
+          destination: 'profile',
+          resync,
+          onStarted,
+        });
 
         expect(result?.firstRunDone).toBe(true);
-        expect(saveRemoteSettings).toHaveBeenLastCalledWith('drive', {
-          bisyncConfigs: {
-            'Drive sync': { app: {}, rclone: { path1: '/a', path2: 'drive:a' } },
+        expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1');
+        expect(saveRemoteSettings).toHaveBeenCalledExactlyOnceWith(
+          'drive',
+          {
+            bisyncConfigs: { 'Drive backup': bisync.config },
           },
+          'Local'
+        );
+        expect(startProfileBatch).toHaveBeenCalledExactlyOnceWith('Bisync', {
+          remoteName: 'drive',
+          profileName: 'Drive backup',
+          source: 'dashboard',
+          resync,
+        });
+      });
+
+      it('distinguishes a failed save from a failed first start', async () => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        const options = { destination: 'profile' as const, resync };
+        saveRemoteSettings.mockRejectedValueOnce(new Error('save failed'));
+        await expect(service.apply(bisync, plan, options)).rejects.toThrow('save failed');
+        expect(startProfileBatch).not.toHaveBeenCalled();
+
+        startProfileBatch.mockRejectedValueOnce(new Error('start failed'));
+        await expect(service.apply(bisync, plan, options)).resolves.toMatchObject({
+          name: 'Drive backup',
+          destination: 'profile',
+          firstRunDone: false,
         });
       });
 

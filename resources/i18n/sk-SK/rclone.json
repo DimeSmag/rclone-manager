@@ -1119,10 +1119,6 @@
     "title": "Odstrániť prázdne zdrojové priečinky",
     "help": "Po presune odstrániť prázdne zdrojové priečinky."
   },
-  "resync": {
-    "title": "Resync",
-    "help": "Vykoná beh resync."
-  },
   "force": {
     "title": "Vynútiť",
     "help": "Obísť bezpečnostnú kontrolu --max-delete a spustiť synchronizáciu."
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Režim resync",
-    "help": "Počas resync uprednostniť verziu, ktorá je: path1, path2, newer, older, larger, smaller (predvolene: path1 pri --resync, inak none bez resync.)"
+    "help": "Verzia uprednostnená pri jednorazovej akcii „Resync“. Pri bežnej synchronizácii sa táto predvoľba nepoužíva. Bez predvoľby má prednosť cesta 1."
   },
   "compare": {
     "title": "Porovnanie",

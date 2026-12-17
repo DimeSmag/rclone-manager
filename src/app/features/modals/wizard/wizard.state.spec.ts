@@ -1,3 +1,4 @@
+import { BackendService } from 'src/app/services/infrastructure/system/backend.service';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
@@ -83,6 +84,7 @@ describe('WizardState', () => {
           provide: WizardService,
           useValue: { ...wizard, mountPluginMissing, mountPluginCheckSkipped },
         },
+        { provide: BackendService, useValue: { activeBackend: signal('Local') } },
         { provide: RemoteFacadeService, useValue: { openRemoteInFiles } },
         {
           provide: NavigationDispatcherService,
@@ -1032,12 +1034,33 @@ describe('WizardState', () => {
     expect(component.previewDeleted()).toBeNull();
   });
 
-  it('cancels a running preview', async () => {
+  it('cancels an in-flight preview when the initial mode changes and waits for cleanup', async () => {
     const component = await create();
-    component.preview.set({ state: 'running', executeId: 'exec-1' });
-    await component.cancelPreview();
+    component.chooseGoal('devices');
+    await settle();
+    component.chooseHomeFolder('Notes');
+    toReview(component);
+    let finishPreview!: (result: null) => void;
+    wizard.preview.mockReturnValue(new Promise<null>(resolve => (finishPreview = resolve)));
+    const running = component.runPreview();
+
+    expect(wizard.preview.mock.calls[0][3].resync).toMatchObject({
+      mode: 'path1',
+      dryRun: true,
+      backendName: 'Local',
+    });
+    component.setInitialResyncMode('newer');
+    expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+    expect(component.preview().state).toBe('cancelling');
+    await component.runPreview();
+    await component.apply();
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
+    expect(wizard.apply).not.toHaveBeenCalled();
+    finishPreview(null);
+    await running;
     expect(component.preview().state).toBe('idle');
-    expect(wizard.cancel).toHaveBeenCalledWith('exec-1');
+    expect(component.previewResult()).toBeNull();
+    expect(component.initialResyncMode()).toBe('newer');
   });
 
   it('sets the mount up, turns on start with the system and lands on done', async () => {
@@ -1227,6 +1250,7 @@ describe('WizardState', () => {
     const component = await create();
     component.chooseGoal('devices');
     await settle();
+    component.chooseHomeFolder('Notes');
     toReview(component);
     wizard.apply.mockResolvedValue({
       destination: 'quick_run',
@@ -1247,6 +1271,7 @@ describe('WizardState', () => {
       execution: { executeId: 'exec-1' },
       firstRunDone: true,
     });
+    component.step.set('review');
     await component.apply();
     expect(component.failureReason()).toBeNull();
   });
@@ -1537,7 +1562,7 @@ describe('WizardState', () => {
           initialRemoteName: 'drive',
           cloneData: expect.objectContaining({
             config: expect.objectContaining({
-              rclone: { path1: '/home/me/Notes', path2: 'drive:Notes', resync: true },
+              rclone: { path1: '/home/me/Notes', path2: 'drive:Notes' },
             }),
           }),
         })

@@ -1119,10 +1119,6 @@
     "title": "Delete Empty Src Dirs",
     "help": "Delete empty source directories after move."
   },
-  "resync": {
-    "title": "Resync",
-    "help": "Performs the resync run."
-  },
   "force": {
     "title": "Force",
     "help": "Bypass --max-delete safety check and run the sync."
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Resync Mode",
-    "help": "During resync, prefer the version that is: path1, path2, newer, older, larger, smaller (default: path1 if --resync, otherwise none for no resync.)"
+    "help": "Preferred version when you explicitly run a one-time Resync. Normal bisync runs ignore this preference. With no preference, Resync uses Path 1."
   },
   "compare": {
     "title": "Compare",

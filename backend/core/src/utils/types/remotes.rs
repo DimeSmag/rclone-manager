@@ -161,12 +161,46 @@ pub struct ProfileParams {
     /// Expected owner for scheduled execution; omitted by interactive callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resync: Option<BisyncResyncOptions>,
     pub source: Option<crate::utils::types::origin::Origin>,
     pub no_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_targets: Option<Vec<(String, String)>>,
     #[serde(skip)]
     pub execute_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BisyncResyncMode {
+    Path1,
+    Path2,
+    Newer,
+    Older,
+    Larger,
+    Smaller,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BisyncResyncOptions {
+    pub backend_name: String,
+    pub path1: String,
+    pub path2: String,
+    pub dry_run: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_resync_mode"
+    )]
+    pub mode: Option<BisyncResyncMode>,
+}
+
+fn deserialize_resync_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BisyncResyncMode>, D::Error> {
+    BisyncResyncMode::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]

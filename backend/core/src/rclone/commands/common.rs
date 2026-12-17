@@ -116,7 +116,13 @@ pub async fn resolve_profile_settings(
         "backendConfigs": settings.backend_configs,
         "runtimeRemoteConfigs": settings.runtime_remote_configs,
     });
-    let params = parse_profile_config(config, &options)?;
+    let params = if operation == OperationType::Bisync {
+        let mut config = config.clone();
+        crate::utils::json_helpers::normalize_bisync_config(&mut config.rclone);
+        parse_profile_config(&config, &options)?
+    } else {
+        parse_profile_config(config, &options)?
+    };
     Ok(ResolvedProfile { backend, params })
 }
 
@@ -208,6 +214,7 @@ pub struct CommonConfigParams {
     pub use_vss: bool,
     pub source: Vec<String>,
     pub dest: String,
+    pub(crate) unexpanded_paths: (Vec<String>, Option<String>),
     pub rclone_config: Value,
     pub vfs_options: Option<HashMap<String, Value>>,
     pub filter_options: Option<HashMap<String, Value>>,
@@ -643,6 +650,11 @@ pub(crate) fn parse_profile_config(
     {
         *reference = interpolate_shell_commands(reference).into_owned();
     }
+    let unexpanded = flatten_rclone_config(&profile.rclone);
+    let unexpanded_paths = (
+        crate::utils::types::remotes::source_paths(&unexpanded),
+        crate::utils::types::remotes::dest_path(&unexpanded),
+    );
     let rclone = interpolate_value(&profile.rclone);
     let rclone_config = flatten_rclone_config(&rclone);
 
@@ -660,6 +672,7 @@ pub(crate) fn parse_profile_config(
         use_vss: app.use_vss,
         source,
         dest,
+        unexpanded_paths,
         rclone_config,
         vfs_options: resolve_profile_options(
             settings,
@@ -1417,6 +1430,7 @@ mod tests {
             OperationType::Cryptcheck,
         ] {
             let body = GenericTransferParams {
+                resync: None,
                 source: common.source[0].clone(),
                 dest: common.dest.clone(),
                 rclone_config: common.rclone_config.clone(),

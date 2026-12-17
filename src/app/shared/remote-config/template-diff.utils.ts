@@ -38,12 +38,38 @@ export interface TemplateDiffResult {
   hasChanges: boolean;
 }
 
+function templateOptions(
+  category: string,
+  options: Record<string, unknown>
+): Record<string, unknown> {
+  if (category !== 'bisync') return options;
+  return Object.fromEntries(
+    Object.entries(options).flatMap(([key, value]) => {
+      if (key.replace(/^-+/, '').toLowerCase() === 'resync') return [];
+      if (
+        ['rclone', 'options', '_config', '_filter', 'backend', 'filter', 'vfs', 'vfsOpt'].includes(
+          key
+        ) &&
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value)
+      ) {
+        const cleaned = templateOptions(category, value as Record<string, unknown>);
+        return Object.keys(cleaned).length ? [[key, cleaned]] : [];
+      }
+      return [[key, value]];
+    })
+  );
+}
+
 /** The sections of a template's values that hold any option. */
 export function nonEmptySections(
   values: UserPresetTemplate['values']
 ): UserPresetTemplate['values'] {
   return Object.fromEntries(
-    Object.entries(values).filter(([, options]) => Object.keys(options ?? {}).length)
+    Object.entries(values)
+      .map(([category, options]) => [category, templateOptions(category, options ?? {})] as const)
+      .filter(([, options]) => Object.keys(options).length)
   );
 }
 
@@ -72,7 +98,7 @@ export function computeTemplateDiff(
       const catItems: TemplateDiffItem[] = [];
       const currentCatObj = currentValues?.[cat];
 
-      for (const [key, templateVal] of Object.entries(kvObj)) {
+      for (const [key, templateVal] of Object.entries(templateOptions(cat, kvObj))) {
         if (templateVal === undefined) continue;
 
         const currentVal = currentCatObj?.[key];
@@ -156,7 +182,7 @@ export function filterTemplateValues(
     const currentCatObj = options.currentValues?.[cat];
     const filteredCatObj: Record<string, unknown> = {};
 
-    for (const [key, val] of Object.entries(kvObj)) {
+    for (const [key, val] of Object.entries(templateOptions(cat, kvObj))) {
       if (val === undefined) continue;
 
       if (options.strategy === 'fill-empty') {
@@ -218,7 +244,10 @@ export function buildTemplateProfile(
     };
   }
   settings[configKey] = {
-    [name]: { app, rclone: structuredClone(template.values[operation] ?? {}) },
+    [name]: {
+      app,
+      rclone: structuredClone(templateOptions(operation, template.values[operation] ?? {})),
+    },
   };
   return { type: operation, name, settings };
 }

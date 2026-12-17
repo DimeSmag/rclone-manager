@@ -19,10 +19,11 @@ pub struct QuickRun {
 }
 
 impl QuickRun {
-    /// Renames a dry run saved under an older name (`dryRun`, `DryRun`) to `dry_run`, in its
-    /// own options and its backend options.
     #[must_use]
-    pub fn with_current_dry_run(mut self) -> Self {
+    pub(crate) fn with_current_options(mut self) -> Self {
+        if self.operation_type == OperationType::Bisync {
+            crate::utils::json_helpers::normalize_bisync_config(&mut self.config);
+        }
         if let Some(rclone) = self.config.get_mut("rclone").and_then(Value::as_object_mut) {
             crate::rclone::commands::sync::normalize_dry_run(rclone);
             if let Some(backend) = rclone.get_mut("backend").and_then(Value::as_object_mut) {

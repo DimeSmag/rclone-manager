@@ -45,6 +45,7 @@ import {
   Origin,
   RemoteConfig,
   PrimaryActionType,
+  BisyncResyncOptions,
   ProfileConfigMap,
   REMOTE_CONFIG_KEYS,
   BackendsRemotesLayout,
@@ -566,7 +567,8 @@ export class RemoteFacadeService {
     opType: SyncOperationType | 'mount' | 'serve',
     profileName: string,
     source: Origin = 'dashboard',
-    noCache?: boolean
+    noCache?: boolean,
+    resync?: BisyncResyncOptions
   ): Promise<void> {
     if (!profileName) {
       throw new Error(
@@ -588,7 +590,21 @@ export class RemoteFacadeService {
     await this.executeAction(
       remoteName,
       opType as RemoteAction,
-      () => this.dispatchJobStart(opType, remoteName, profileName, source, noCache),
+      async () => {
+        try {
+          return await this.dispatchJobStart(
+            opType,
+            remoteName,
+            profileName,
+            source,
+            noCache,
+            resync
+          );
+        } catch (error) {
+          if (resync) await this.refreshAll();
+          throw error;
+        }
+      },
       profileName,
       opType
     );
@@ -599,7 +615,8 @@ export class RemoteFacadeService {
     remoteName: string,
     profile: string,
     source: Origin,
-    noCache?: boolean
+    noCache?: boolean,
+    resync?: BisyncResyncOptions
   ): Promise<unknown> {
     if (opType === 'mount') {
       return this.mountService.mountRemoteProfile(remoteName, profile, source, noCache);
@@ -616,6 +633,7 @@ export class RemoteFacadeService {
       profileName: profile,
       source,
       noCache,
+      ...(resync ? { resync } : {}),
     });
   }
 

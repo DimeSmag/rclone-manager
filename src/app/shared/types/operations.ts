@@ -1,3 +1,4 @@
+import type { BisyncResyncOptions } from './remote-config';
 import type { PillTone } from './pill';
 import { OPERATION_REGISTRY } from './operation-registry';
 
@@ -106,6 +107,8 @@ export interface StartJobEvent {
   type: PrimaryActionType;
   remoteName: string;
   profileName: string;
+  quickRunId?: string;
+  resync?: BisyncResyncOptions;
 }
 
 export interface StopJobEvent {

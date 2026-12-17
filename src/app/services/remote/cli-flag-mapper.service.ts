@@ -149,6 +149,9 @@ export class CliFlagMapperService {
   ): ClassifiedFlag {
     // Short flag aliases (e.g. -P -> progress, -v -> verbose)
     const keyLower = SHORT_FLAG_ALIASES[flag.key] ?? flag.key.toLowerCase();
+    if (keyLower === 'resync' || keyLower === 'no-resync' || keyLower === '1')
+      return { flag, status: 'unknown' };
+
     const find = (key: string): LookupEntry | undefined =>
       lookupTable[key] ?? lookupTable[key.replace(/[-_]/g, '')];
 

@@ -70,6 +70,33 @@ describe('OperationControlComponent file reports', () => {
     expect(new Set(buttons(show('sync', { busy: true })))).toEqual(new Set(['warn']));
   });
 
+  it('offers a one-time action only for a configured, idle bisync', () => {
+    const find = (host: HTMLElement): HTMLButtonElement | undefined =>
+      Array.from(host.querySelectorAll('button')).find(button =>
+        button.textContent.includes('dashboard.appDetail.resync')
+      );
+    expect(find(show('sync'))).toBeUndefined();
+    const host = show('bisync');
+    expect(find(host)?.disabled).toBe(true);
+    const paths = { source: 'a:', destination: 'b:', hasSource: true, hasDestination: true };
+    const configured = { profileName: 'Daily', pathConfig: paths };
+    fixture.componentRef.setInput('config', config('bisync', configured));
+    fixture.detectChanges();
+    const requested = vi.fn();
+    fixture.componentInstance.resyncRequested.subscribe(requested);
+    find(host)?.click();
+    expect(requested).toHaveBeenCalledTimes(1);
+    for (const extra of [
+      { isActive: true },
+      { isLoading: true },
+      { pathConfig: { ...paths, hasDestination: false } },
+    ]) {
+      fixture.componentRef.setInput('config', config('bisync', { ...configured, ...extra }));
+      fixture.detectChanges();
+      expect(find(host)?.disabled).toBe(true);
+    }
+  });
+
   it('offers the reports to choose from for sync, copy and move only', () => {
     for (const operation of ['sync', 'copy', 'move'] as const) {
       expect(show(operation).querySelectorAll('.report-options [appPill]')).toHaveLength(6);

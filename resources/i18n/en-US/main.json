@@ -2166,7 +2166,6 @@
       "dryRun": "Dry Run",
       "dryRunActive": "Dry run is active - no changes will be made",
       "resync": "Resync",
-      "resyncActive": "Resync is active - performing full resynchronization",
       "remoteSettings": "Remote Settings",
       "indexSettings": "Directory Listings Settings",
       "index": "Directory Listings",
@@ -3098,7 +3097,7 @@
         },
         "where": {
           "stream": "This folder is a doorway: your files stay in the cloud, show up here and download when you open them. Pick an empty folder. Anything you put in it is saved to the cloud too.",
-          "twoWay": "You can pick a folder you already use. The first run compares it with the cloud and merges both, and nothing is deleted. After that, a change on one side, deleting a file included, shows up on the other.",
+          "twoWay": "You can choose a folder you already use. The first run builds the file listings with a one-time Resync. Later runs propagate changes, including deletions, in both directions.",
           "mirror": "The cloud folder will become an exact copy of your folder. Files in it that are not in your folder will be deleted. A new or empty cloud folder is the safest choice.",
           "streamWindows": "The cloud shows up as a drive in File Explorer, like a USB stick. Your files stay in the cloud and download when you open them. You can also pick a folder instead. Anything you put in it is saved to the cloud too."
         }
@@ -3199,7 +3198,7 @@
         "heading": "Here is what will happen",
         "advanced": "Open in the full editor",
         "start": "Set up and start",
-        "firstRun": "The first run compares both sides and merges them. It can take a while, and nothing is deleted.",
+        "firstRun": "The first run uses Resync once to build the file listings. The local folder is Path 1 and the cloud is Path 2.",
         "startOnLogin": "Also start this app when the computer starts",
         "mountPlugin": {
           "title": "One more thing is needed",
@@ -3264,7 +3263,7 @@
         "downloadLocalChange": "Nothing in the cloud is ever changed.",
         "twoWayChange": "A change on either side is copied to the other.",
         "twoWayDelete": "A file deleted on one side is deleted on the other.",
-        "twoWayConflict": "If a file changes on both sides, both versions are kept.",
+        "twoWayConflict": "After setup, normal bisync keeps both versions when a file changes on both sides and the default conflict policy is in use.",
         "migrateCopy": "Every file is copied to the new cloud.",
         "migrateKeep": "The old cloud stays as it is.",
         "migrateMove": "Files are removed from the old cloud once they are copied.",
@@ -3342,8 +3341,8 @@
         "title": "All set!",
         "stream": "Your cloud is now in {{path}}.",
         "streamSaf": "Your cloud is now in the Files app.",
-        "twoWayReady": "The first sync is done. From now on both sides stay the same.",
-        "twoWayFailed": "It is set up, but the first sync did not finish.",
+        "twoWayReady": "The first sync finished. Later runs use normal bisync.",
+        "twoWayFailed": "Your setup was saved. Check the job status if the outcome is unclear. If you still need to rebuild the listings, use “Resync” on the saved setup.",
         "started": "It has started. You can follow its progress in the app.",
         "checkStarted": "The check has started. When it ends, you can see which files differ.",
         "findIt": "You can find it later under Flow › Quick Runs as “{{name}}”.",
@@ -3428,6 +3427,26 @@
         "title": "Remove this setup?",
         "remove": "Remove"
       }
+    },
+    "bisyncResync": {
+      "path1": "Path 1",
+      "path2": "Path 2",
+      "dryRun": "Dry run. Files will stay unchanged.",
+      "liveRun": "Live run. Files may change.",
+      "mode": "Version to keep",
+      "warning": "Resync can overwrite existing file versions and bypasses normal bisync conflict handling.",
+      "help": "This choice applies to this run only. If rclone cannot compare modification times or sizes for the selected mode, it uses Path 1.",
+      "modes": {
+        "path1": "Path 1",
+        "path2": "Path 2",
+        "newer": "Newer version",
+        "older": "Older version",
+        "larger": "Larger file",
+        "smaller": "Smaller file"
+      },
+      "previewCancelling": "Stopping the preview…",
+      "previewCancelFailed": "Could not confirm that the preview stopped. Check its job status.",
+      "previewCleanupFailed": "Could not remove the temporary preview. Check the Quick Run before starting the setup again."
     }
   },
   "nautilus": {
@@ -4166,9 +4185,10 @@
       "sourceOverlapsDestination": "The source {{source}} and the destination {{destination}} overlap: one is inside the other. Choose a destination that does not overlap any source.",
       "overlappingRemotes": "The source and the destination overlap: one is inside the other. Choose a destination outside the source, or exclude it with a filter rule.",
       "backupDirOverlaps": "“Backup Dir” must not be inside the source or the destination, and must not contain either of them.",
-      "bisyncAborted": "Bisync stopped after an error, and later runs usually stop the same way. Run it once with “Resync” turned on to continue. To let later runs recover by themselves, turn on “Resilient” and “Recover”.",
+      "bisyncAborted": "Bisync stopped after an error. Check both paths, then choose “Resync” to run it once if you need to rebuild the file listings.",
       "bisyncWorkdirUnavailable": "The default working directory for Bisync is unavailable on Android.",
-      "bisyncWorkdirCreateFailed": "Could not create the default working directory for Bisync on Android."
+      "bisyncWorkdirCreateFailed": "Could not create the default working directory for Bisync on Android.",
+      "bisyncTargetChanged": "The backend, paths, or dry-run setting changed. Review the current settings and confirm again."
     },
     "serve": {
       "remoteEmpty": "Remote name cannot be empty",

@@ -2166,7 +2166,6 @@
       "dryRun": "Simulacro",
       "dryRunActive": "Simulacro activo: no se realizarán cambios",
       "resync": "Resincronizar",
-      "resyncActive": "Resincronización activa: realizando resincronización completa",
       "remoteSettings": "Ajustes de remoto",
       "indexSettings": "Ajustes de listados de directorio",
       "index": "Listados de directorio",
@@ -3098,7 +3097,7 @@
         },
         "where": {
           "stream": "Esta carpeta es como una puerta: tus archivos se quedan en la nube, aparecen aquí y se descargan al abrirlos. Elige una carpeta vacía. Todo lo que pongas en ella también se guarda en la nube.",
-          "twoWay": "Puedes elegir una carpeta que ya uses. La primera vez se compara con la nube y se unen las dos, sin borrar nada. Después, un cambio en un lado, incluido borrar un archivo, se refleja en el otro.",
+          "twoWay": "Puedes elegir una carpeta que ya uses. La primera ejecución crea las listas de archivos con una resincronización puntual. Las siguientes propagan los cambios, incluidas las eliminaciones, en ambos sentidos.",
           "mirror": "La carpeta de la nube quedará como una copia exacta de la tuya. Los archivos que tenga y que no estén en tu carpeta se borrarán. Lo más seguro es elegir una carpeta de la nube nueva o vacía.",
           "streamWindows": "La nube aparece en el Explorador de archivos como una unidad, igual que una memoria USB. Tus archivos siguen en la nube y se descargan cuando los abres. También puedes elegir una carpeta en su lugar. Todo lo que pongas en ella también se guarda en la nube."
         }
@@ -3199,7 +3198,7 @@
         "heading": "Esto es lo que pasará",
         "advanced": "Abrir en el editor completo",
         "start": "Configurar e iniciar",
-        "firstRun": "La primera ejecución compara ambos lados y los une. Puede tardar un poco y no se borra nada.",
+        "firstRun": "La primera ejecución resincroniza una sola vez para crear las listas de archivos. La carpeta local es la ruta 1 y la nube es la ruta 2.",
         "startOnLogin": "Abrir también esta app al encender el equipo",
         "mountPlugin": {
           "title": "Falta una cosa más",
@@ -3264,7 +3263,7 @@
         "downloadLocalChange": "Nunca se cambia nada en la nube.",
         "twoWayChange": "Un cambio en cualquiera de los lados se copia al otro.",
         "twoWayDelete": "Un archivo borrado en un lado se borra en el otro.",
-        "twoWayConflict": "Si un archivo cambia en ambos lados, se guardan las dos versiones.",
+        "twoWayConflict": "Después de configurar la sincronización bidireccional, si un archivo cambia en ambos lados, se conservan las dos versiones con la política de conflictos predeterminada.",
         "migrateCopy": "Cada archivo se copia a la nube nueva.",
         "migrateKeep": "La nube antigua queda como está.",
         "migrateMove": "Los archivos se eliminan de la nube antigua una vez copiados.",
@@ -3342,8 +3341,8 @@
         "title": "¡Listo!",
         "stream": "Tu nube ya está en {{path}}.",
         "streamSaf": "Tu nube ya está en la app Archivos.",
-        "twoWayReady": "La primera sincronización ha terminado. A partir de ahora ambos lados seguirán iguales.",
-        "twoWayFailed": "Está configurada, pero la primera sincronización no terminó.",
+        "twoWayReady": "La primera sincronización ha terminado. Las siguientes serán sincronizaciones bidireccionales normales.",
+        "twoWayFailed": "Se ha guardado la configuración. Si no sabes cómo terminó la tarea, consulta su estado. Si todavía necesitas reconstruir las listas de archivos, elige «Resincronizar» en la configuración guardada.",
         "started": "Ha empezado. Puedes seguir su progreso en la app.",
         "checkStarted": "La comprobación ha empezado. Cuando termine, podrás ver qué archivos difieren.",
         "findIt": "Lo encontrarás después en Flow › Ejecuciones rápidas como «{{name}}».",
@@ -3428,6 +3427,26 @@
         "title": "¿Quitar esta configuración?",
         "remove": "Quitar"
       }
+    },
+    "bisyncResync": {
+      "path1": "Ruta 1",
+      "path2": "Ruta 2",
+      "dryRun": "Simulacro. Los archivos no cambiarán.",
+      "liveRun": "Ejecución real. Los archivos pueden cambiar.",
+      "mode": "Versión que se conservará",
+      "warning": "La resincronización puede sobrescribir versiones existentes de los archivos y omite la gestión habitual de conflictos de la sincronización bidireccional.",
+      "help": "Esta elección solo se aplica a esta ejecución. Si rclone no puede comparar las fechas de modificación o los tamaños según el modo elegido, usa la ruta 1.",
+      "modes": {
+        "path1": "Ruta 1",
+        "path2": "Ruta 2",
+        "newer": "Versión más reciente",
+        "older": "Versión más antigua",
+        "larger": "Archivo de mayor tamaño",
+        "smaller": "Archivo de menor tamaño"
+      },
+      "previewCancelling": "Deteniendo la vista previa…",
+      "previewCancelFailed": "No se ha podido confirmar que la vista previa se haya detenido. Consulta el estado de su tarea.",
+      "previewCleanupFailed": "No se ha podido eliminar la vista previa temporal. Comprueba la ejecución rápida antes de volver a configurar la sincronización."
     }
   },
   "nautilus": {
@@ -4166,9 +4185,10 @@
       "sourceOverlapsDestination": "El origen {{source}} y el destino {{destination}} se solapan: uno está dentro del otro. Elige un destino que no se solape con ningún origen.",
       "overlappingRemotes": "El origen y el destino se solapan: uno está dentro del otro. Elige un destino fuera del origen o exclúyelo con una regla de filtro.",
       "backupDirOverlaps": "«Directorio de respaldo» no puede estar dentro del origen ni del destino, ni contener ninguno de ellos.",
-      "bisyncAborted": "La sincronización bidireccional se detuvo tras un error, y las siguientes ejecuciones suelen detenerse igual. Ejecútela una vez con «Resincronizar» activado para continuar. Para que las siguientes ejecuciones se recuperen solas, active «Resiliente» y «Recuperar».",
+      "bisyncAborted": "La sincronización bidireccional se detuvo por un error. Revisa ambas rutas y, si necesitas reconstruir las listas de archivos, elige «Resincronizar» para hacerlo una vez.",
       "bisyncWorkdirUnavailable": "El directorio de trabajo predeterminado de la sincronización bidireccional no está disponible en Android.",
-      "bisyncWorkdirCreateFailed": "No se pudo crear el directorio de trabajo predeterminado de la sincronización bidireccional en Android."
+      "bisyncWorkdirCreateFailed": "No se pudo crear el directorio de trabajo predeterminado de la sincronización bidireccional en Android.",
+      "bisyncTargetChanged": "Ha cambiado el servidor, alguna ruta o el ajuste de simulacro. Revisa la configuración actual y vuelve a confirmar."
     },
     "serve": {
       "remoteEmpty": "El nombre del remoto no puede estar vacío",

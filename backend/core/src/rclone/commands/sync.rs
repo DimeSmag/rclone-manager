@@ -6,16 +6,16 @@ use serde_json::{Map, Value, json};
 
 use crate::rclone::backend::{routing_transport::RoutingTransport, types::Backend};
 use crate::rclone::endpoints::operations;
-use crate::utils::json_helpers::build_full_path;
+use crate::utils::json_helpers::{build_full_path, take_bisync_mode};
 use crate::utils::types::jobs::JobType;
 use crate::utils::types::origin::Origin;
 use crate::utils::types::remotes::OperationType;
-use crate::utils::types::remotes::ProfileParams;
+use crate::utils::types::remotes::{BisyncResyncOptions, ProfileParams};
 use crate::utils::types::starter::Starter;
 
 use super::common::{
-    ResolvedProfile, backend_os, connect_path, is_directory, parse_fs, remote_connections,
-    split_file_path,
+    CommonConfigParams, ResolvedProfile, backend_os, connect_path, is_directory, parse_fs,
+    remote_connections, split_file_path,
 };
 use super::index::{move_index_options, narrow_to_changes};
 use super::job::{JobMetadata, SubmitJobOptions};
@@ -114,6 +114,7 @@ pub struct GenericTransferParams {
     pub transfer_type: OperationType,
     pub is_dir: bool,
     pub dry_run: Option<bool>,
+    pub resync: Option<BisyncResyncOptions>,
 }
 
 impl GenericTransferParams {
@@ -132,9 +133,36 @@ impl GenericTransferParams {
     }
 
     pub fn to_rclone_body(&self, windows: bool) -> Result<Value, String> {
-        let mut builder = crate::rclone::commands::common::RclonePayloadBuilder::from_rclone_config(
-            &self.rclone_config,
-        );
+        let mut config = self.rclone_config.clone();
+        let mut resync_mode = None;
+        if self.transfer_type == OperationType::Bisync {
+            crate::utils::json_helpers::normalize_bisync_config(&mut config);
+            if let Some(options) = config.as_object_mut() {
+                let saved_mode = options.remove("resyncMode");
+                if let Some(resync) = &self.resync {
+                    resync_mode = if let Some(mode) = resync.mode {
+                        Some(json!(mode))
+                    } else {
+                        match saved_mode {
+                            None => None,
+                            Some(Value::String(mode)) if matches!(mode.as_str(), "" | "none") => {
+                                None
+                            }
+                            Some(mode) => Some(json!(
+                                serde_json::from_value::<
+                                    crate::utils::types::remotes::BisyncResyncMode,
+                                >(mode)
+                                .map_err(|_| invalid_option("resyncMode"))?
+                            )),
+                        }
+                    };
+                }
+            }
+        } else if self.resync.is_some() {
+            return Err(invalid_option("resync"));
+        }
+        let mut builder =
+            crate::rclone::commands::common::RclonePayloadBuilder::from_rclone_config(&config);
 
         // A dry run reaches rclone under one name, the flat `dry_run` every call reads; the
         // names it was saved under go.
@@ -266,6 +294,19 @@ impl GenericTransferParams {
             builder.as_map_mut().remove("_filter");
         }
         builder.with_backend_options(backend_opts.as_ref());
+        if self.transfer_type == OperationType::Bisync {
+            take_bisync_mode(builder.as_map_mut());
+            if self.resync.is_some() {
+                builder.insert("resync", true);
+                if let Some(mode) = resync_mode {
+                    builder.insert("resyncMode", mode);
+                }
+            }
+            // The native bisync endpoint reads dryRun (or _config.DryRun).
+            if is_dry_run {
+                builder.insert("dryRun", true);
+            }
+        }
         builder.with_runtime_remote_options(self.runtime_remote_options.as_ref())?;
         Ok(builder.build())
     }
@@ -366,7 +407,7 @@ fn build_archive_final_dest(source: &str, dest: &str, format: &str) -> String {
     format!("{dest}{separator}{name}.{format}")
 }
 
-fn invalid_option(key: &str) -> String {
+pub(crate) fn invalid_option(key: &str) -> String {
     crate::localized_error!("backendErrors.rclone.invalidFlags", "error" => key)
 }
 
@@ -876,6 +917,7 @@ async fn submit_transfer_batch_inner(
             transfer_type,
             is_dir,
             dry_run: Some(dry_run),
+            resync: metadata.resync.clone(),
         };
         let (endpoint, payload) = if matches!(
             transfer_type,
@@ -956,17 +998,57 @@ async fn submit_transfer_batch_inner(
     .await
 }
 
+pub(crate) fn validate_bisync_target(
+    request: &BisyncResyncOptions,
+    common: &CommonConfigParams,
+    dry_run: bool,
+) -> Result<(), String> {
+    let (sources, dest) = &common.unexpanded_paths;
+    if sources.as_slice() != [request.path1.as_str()]
+        || dest.as_deref() != Some(request.path2.as_str())
+        || dry_run != request.dry_run
+    {
+        return Err(crate::localized_error!(
+            "backendErrors.operations.bisyncTargetChanged"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_profile_resync(operation: OperationType, params: &ProfileParams) -> Result<(), String> {
+    if let Some(resync) = &params.resync
+        && (operation != OperationType::Bisync
+            || matches!(
+                params.source,
+                Some(Origin::Automation | Origin::Startup | Origin::Workflow)
+            )
+            || params
+                .backend_name
+                .as_ref()
+                .is_some_and(|backend| backend != &resync.backend_name))
+    {
+        return Err(invalid_option("resync"));
+    }
+    Ok(())
+}
+
 pub async fn start_profile_batch(
     app: AppHandle,
     transfer_type: OperationType,
     params: ProfileParams,
 ) -> Result<u64, String> {
+    validate_profile_resync(transfer_type, &params)?;
+    let expected_backend = params
+        .resync
+        .as_ref()
+        .map(|r| r.backend_name.as_str())
+        .or(params.backend_name.as_deref());
     let resolved = crate::rclone::commands::common::resolve_profile_settings(
         &app,
         &params.remote_name,
         &params.profile_name,
         transfer_type,
-        params.backend_name.as_deref(),
+        expected_backend,
     )
     .await?;
 
@@ -979,8 +1061,22 @@ pub(crate) async fn start_resolved_profile_batch(
     transfer_type: OperationType,
     params: ProfileParams,
 ) -> Result<u64, String> {
+    validate_profile_resync(transfer_type, &params)?;
     let backend = resolved.backend;
     let mut common = resolved.params;
+    let dry_run = lookup_dry_run(
+        &common.rclone_config,
+        common.backend_options.as_ref(),
+        transfer_type,
+    );
+    if let Some(resync) = &params.resync {
+        if backend.name != resync.backend_name {
+            return Err(
+                crate::localized_error!("backendErrors.request.failed", "error" => "Backend selection changed"),
+            );
+        }
+        validate_bisync_target(resync, &common, dry_run)?;
+    }
 
     // A changed folder of one source has to be synced with the same folder of every other
     // source, so a sync of several sources runs whole, as one union.
@@ -1016,13 +1112,6 @@ pub(crate) async fn start_resolved_profile_batch(
         )
     };
 
-    // Detect if DryRun was set in the resolved options
-    let dry_run = lookup_dry_run(
-        &common.rclone_config,
-        common.backend_options.as_ref(),
-        transfer_type,
-    );
-
     let metadata_source = if is_scoped {
         target_pairs.iter().map(|(s, _)| s.clone()).collect()
     } else {
@@ -1037,7 +1126,7 @@ pub(crate) async fn start_resolved_profile_batch(
         common.dest.clone()
     };
 
-    let metadata = JobMetadata::new(
+    let mut metadata = JobMetadata::new(
         params.remote_name.clone(),
         transfer_type.as_job_type().unwrap_or(JobType::Sync),
         metadata_source,
@@ -1048,6 +1137,7 @@ pub(crate) async fn start_resolved_profile_batch(
     .with_no_cache(params.no_cache.unwrap_or(false))
     .with_dry_run(dry_run)
     .with_execute_id(params.execute_id);
+    metadata.resync = params.resync;
 
     submit_transfer_batch(
         app,
@@ -1241,6 +1331,470 @@ mod batch_tests {
                 .unwrap()
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn bisync_confirms_the_backend_ordered_unexpanded_paths_and_dry_run() {
+        use crate::rclone::commands::{mount::mount_remote_profile, serve::start_serve_profile};
+        use crate::services::flow::quick_run::{commands::start_quick_run, types::QuickRun};
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+
+        let mut runner = BatchBackend::new(vec![], false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager = rcman::SettingsManager::builder("bisync-test", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs"))
+            .build()
+            .unwrap();
+        let config = json!({"app": {}, "rclone": {
+            "path1": "drive:$(os)", "path2": "/target", "dry_run": false
+        }});
+        settings
+            .sub_settings("remotes")
+            .unwrap()
+            .set("drive", &json!({"bisyncConfigs": {"Daily": config}}))
+            .unwrap();
+        let quick_runs = settings.sub_settings("quick_runs").unwrap();
+        for (id, operation_type) in [
+            ("bisync", OperationType::Bisync),
+            ("mount", OperationType::Mount),
+            ("serve", OperationType::Serve),
+        ] {
+            quick_runs
+                .set(
+                    id,
+                    &QuickRun {
+                        id: id.into(),
+                        name: id.into(),
+                        description: None,
+                        remote_name: "drive".into(),
+                        operation_type,
+                        config: config.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        runner.app.manage(settings);
+
+        let params = ProfileParams {
+            remote_name: "drive".into(),
+            profile_name: "Daily".into(),
+            backend_name: None,
+            source: Some(Origin::Dashboard),
+            no_cache: None,
+            scoped_targets: None,
+            execute_id: None,
+            resync: None,
+        };
+        let request = BisyncResyncOptions {
+            backend_name: "Local".into(),
+            path1: "drive:$(os)".into(),
+            path2: "/target".into(),
+            dry_run: false,
+            mode: None,
+        };
+        for (request, error) in [
+            (
+                BisyncResyncOptions {
+                    backend_name: "NAS".into(),
+                    ..request.clone()
+                },
+                "Backend selection changed",
+            ),
+            (
+                BisyncResyncOptions {
+                    path1: "drive:linux".into(),
+                    ..request.clone()
+                },
+                "bisyncTargetChanged",
+            ),
+            (
+                BisyncResyncOptions {
+                    path2: "/other".into(),
+                    ..request.clone()
+                },
+                "bisyncTargetChanged",
+            ),
+            (
+                BisyncResyncOptions {
+                    dry_run: true,
+                    ..request.clone()
+                },
+                "bisyncTargetChanged",
+            ),
+        ] {
+            let profile = ProfileParams {
+                resync: Some(request.clone()),
+                ..params.clone()
+            };
+            assert!(
+                start_profile_batch(runner.app.clone(), OperationType::Bisync, profile)
+                    .await
+                    .unwrap_err()
+                    .contains(error)
+            );
+            assert!(
+                start_quick_run(runner.app.clone(), "bisync".into(), Some(request))
+                    .await
+                    .unwrap_err()
+                    .contains(error)
+            );
+        }
+        for source in [Origin::Automation, Origin::Startup, Origin::Workflow] {
+            let denied = ProfileParams {
+                source: Some(source),
+                resync: Some(request.clone()),
+                ..params.clone()
+            };
+            assert!(
+                start_profile_batch(runner.app.clone(), OperationType::Bisync, denied)
+                    .await
+                    .unwrap_err()
+                    .contains("invalidFlags")
+            );
+        }
+        let confirmed = ProfileParams {
+            resync: Some(request.clone()),
+            ..params
+        };
+        assert!(
+            start_profile_batch(runner.app.clone(), OperationType::Sync, confirmed.clone())
+                .await
+                .unwrap_err()
+                .contains("invalidFlags")
+        );
+        assert!(
+            mount_remote_profile(runner.app.clone(), confirmed.clone())
+                .await
+                .unwrap_err()
+                .contains("invalidFlags")
+        );
+        assert!(
+            start_serve_profile(runner.app.clone(), confirmed)
+                .await
+                .err()
+                .unwrap()
+                .contains("invalidFlags")
+        );
+        for id in ["mount", "serve"] {
+            assert!(
+                start_quick_run(runner.app.clone(), id.into(), Some(request.clone()))
+                    .await
+                    .unwrap_err()
+                    .contains("invalidFlags")
+            );
+        }
+        let qr = crate::services::automation::runtime::quick_run(&runner.app, "bisync").unwrap();
+        let workflow =
+            crate::utils::types::starter::WorkflowRun::new("wf", "Workflow", "node", vec![]);
+        assert!(
+            crate::services::flow::quick_run::commands::start_quick_run_snapshot(
+                runner.app.clone(),
+                runner.backend.clone(),
+                qr,
+                Some(workflow),
+                None,
+                Some(request)
+            )
+            .await
+            .unwrap_err()
+            .contains("invalidFlags")
+        );
+        assert!(runner.requests().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bisync_batch_uses_the_request_once_and_ignores_shared_resync_flags() {
+        use crate::utils::types::remotes::BisyncResyncMode;
+        for mode in [None, Some(BisyncResyncMode::Path1)] {
+            let mut runner = BatchBackend::new(vec![("folder", Ok(true))], true).await;
+            let config = json!({"path1": "drive:folder", "path2": "/target",
+                "resync": true, "_config": {"resync_mode": "newer", "Transfers": 4},
+                "workdir": "/work", "conflictResolve": "none",
+                "backend": {"resync": true}, "_filter": {"--ReSync": true}
+            });
+            let mut common = parse_common_config(&config, &json!({})).unwrap();
+            common.backend_options = Some(HashMap::from([
+                ("--RESYNC".into(), json!(true)),
+                ("--resync-mode".into(), json!("path2")),
+            ]));
+            common.filter_options = Some(HashMap::from([
+                ("ResyncMode".into(), json!("older")),
+                ("IncludeRule".into(), json!(["*.txt"])),
+            ]));
+            let mut metadata = JobMetadata::new(
+                "drive",
+                JobType::Bisync,
+                common.source.clone(),
+                &common.dest,
+            );
+            metadata.resync = mode.map(|mode| BisyncResyncOptions {
+                backend_name: runner.backend.name.clone(),
+                path1: "drive:folder".into(),
+                path2: "/target".into(),
+                dry_run: false,
+                mode: Some(mode),
+            });
+            assert!(
+                submit_transfer_batch(
+                    runner.app.clone(),
+                    runner.backend.clone(),
+                    OperationType::Bisync,
+                    vec![("drive:folder".into(), "/target".into())],
+                    &common,
+                    ChainMode::Foreground,
+                    metadata
+                )
+                .await
+                .unwrap_err()
+                .contains("batch captured")
+            );
+            let requests = runner.requests().await;
+            let body = &requests[1].1["inputs"][0];
+            assert_eq!(body["resync"], mode.map_or(Value::Null, |_| json!(true)));
+            assert_eq!(
+                body["resyncMode"],
+                mode.map_or(Value::Null, |mode| json!(mode))
+            );
+            assert_eq!(body["path1"], "drive:folder");
+            assert_eq!(body["path2"], "/target");
+            assert_eq!(body["workdir"], "/work");
+            assert_eq!(body["conflictResolve"], "none");
+            assert_eq!(body["_config"], json!({"Transfers": 4}));
+            assert_eq!(body["_filter"], json!({"IncludeRule": ["*.txt"]}));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rclone 1.76.0 or newer on PATH"]
+    async fn bisync_one_time_resync() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+        use crate::utils::types::{jobs::JobStatus, remotes::BisyncResyncMode};
+        use std::fs;
+        use std::process::{Child, Command, Stdio};
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("rclone.conf");
+        fs::write(&config, "").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let _daemon = Daemon(
+            Command::new("rclone")
+                .arg("--config")
+                .arg(&config)
+                .args(["rcd", "--rc-no-auth", "--rc-addr", &address.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while TcpStream::connect(address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("rclone RC must start");
+
+        let settings: AppSettingsManager = rcman::SettingsManager::builder("bisync-test", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("workflows").with_profiles())
+            .build()
+            .unwrap();
+        let backend = Backend::new_remote("Fixture", "127.0.0.1", address.port());
+        let manager = BackendManager::new();
+        manager
+            .add(
+                &settings,
+                backend,
+                crate::rclone::backend::CopySources::default(),
+            )
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "Fixture").await.unwrap();
+        let cache = manager.job_cache_for("Fixture");
+
+        let [left, right, workdir, dry_left, dry_right, dry_workdir] =
+            ["left", "right", "work", "dry-left", "dry-right", "dry-work"]
+                .map(|name| directory.path().join(name));
+        for path in [&left, &right, &workdir, &dry_left, &dry_right, &dry_workdir] {
+            fs::create_dir(path).unwrap();
+        }
+        let record = json!({"bisyncConfigs": {
+            "Daily": {"app": {}, "rclone": {
+                "path1": left, "path2": right, "workdir": workdir,
+                "resync": true, "resyncMode": "path2"
+            }},
+            "Preview": {"app": {}, "rclone": {
+                "path1": dry_left, "path2": dry_right, "workdir": dry_workdir,
+                "dry_run": true, "resync": true, "resyncMode": "path2"
+            }}
+        }});
+        settings
+            .sub_settings("remotes")
+            .unwrap()
+            .set("drive", &record)
+            .unwrap();
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(AutomationsCache::new());
+        app.manage(RcloneState::new(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let run = |profile: &str, explicit: bool| {
+            let profile = profile.to_owned();
+            let resync = explicit.then(|| {
+                let rclone = &record["bisyncConfigs"][&profile]["rclone"];
+                BisyncResyncOptions {
+                    backend_name: "Fixture".into(),
+                    path1: rclone["path1"].as_str().unwrap().into(),
+                    path2: rclone["path2"].as_str().unwrap().into(),
+                    dry_run: rclone["dry_run"] == true,
+                    mode: Some(BisyncResyncMode::Path1),
+                }
+            });
+            let app = app.clone();
+            let cache = cache.clone();
+            async move {
+                let params = ProfileParams {
+                    remote_name: "drive".into(),
+                    profile_name: profile,
+                    backend_name: None,
+                    source: Some(Origin::Dashboard),
+                    no_cache: None,
+                    scoped_targets: None,
+                    execute_id: None,
+                    resync,
+                };
+                let id = start_profile_batch(app, OperationType::Bisync, params)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(25), cache.wait_until_finished(id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        for name in ["keep1", "keep2", "keep3", "to-delete", "conflict"] {
+            fs::write(left.join(name), b"shared").unwrap();
+        }
+        fs::write(left.join("winner"), b"left version").unwrap();
+        fs::write(right.join("winner"), b"a different right version").unwrap();
+
+        let first = run("Daily", true).await;
+        assert_eq!(first.status, JobStatus::Completed, "{:?}", first.error);
+        assert!(first.request.is_none());
+        assert_eq!(fs::read(right.join("winner")).unwrap(), b"left version");
+        assert_eq!(fs::read(left.join("winner")).unwrap(), b"left version");
+        assert_eq!(
+            fs::read_dir(&workdir)
+                .unwrap()
+                .flatten()
+                .filter(|file| { file.path().extension().is_some_and(|ext| ext == "lst") })
+                .count(),
+            2
+        );
+        let saved = app
+            .state::<AppSettingsManager>()
+            .sub_settings("remotes")
+            .unwrap()
+            .get_value("drive")
+            .unwrap();
+        assert_eq!(
+            saved["bisyncConfigs"]["Daily"]["rclone"]["resyncMode"],
+            "path2"
+        );
+
+        fs::remove_file(left.join("to-delete")).unwrap();
+        let deleted = run("Daily", false).await;
+        assert_eq!(deleted.status, JobStatus::Completed, "{:?}", deleted.error);
+        assert!(!right.join("to-delete").exists());
+
+        for (offset, side, content) in [
+            (10, &left, b"left conflict version".as_slice()),
+            (
+                20,
+                &right,
+                b"modified independently on the right".as_slice(),
+            ),
+        ] {
+            let file = fs::File::create(side.join("conflict")).unwrap();
+            std::io::Write::write_all(&mut &file, content).unwrap();
+            let changed = std::time::SystemTime::now() + Duration::from_secs(offset);
+            file.set_times(fs::FileTimes::new().set_modified(changed))
+                .unwrap();
+        }
+        let conflict = run("Daily", false).await;
+        assert_eq!(
+            conflict.status,
+            JobStatus::Completed,
+            "{:?}",
+            conflict.error
+        );
+        for side in [&left, &right] {
+            let contents: Vec<_> = fs::read_dir(side)
+                .unwrap()
+                .flatten()
+                .map(|entry| fs::read(entry.path()).unwrap())
+                .collect();
+            assert!(contents.iter().any(|data| data == b"left conflict version"));
+            assert!(
+                contents
+                    .iter()
+                    .any(|data| data == b"modified independently on the right")
+            );
+        }
+
+        fs::write(dry_left.join("winner"), b"dry left").unwrap();
+        fs::write(dry_right.join("winner"), b"dry right").unwrap();
+        let preview = run("Preview", true).await;
+        assert_eq!(preview.status, JobStatus::Completed, "{:?}", preview.error);
+        assert_eq!(fs::read(dry_left.join("winner")).unwrap(), b"dry left");
+        assert_eq!(fs::read(dry_right.join("winner")).unwrap(), b"dry right");
+        assert!(
+            fs::read_dir(&dry_workdir)
+                .unwrap()
+                .flatten()
+                .all(|file| { file.path().extension().is_none_or(|ext| ext != "lst") })
+        );
+        let live_config = app
+            .state::<AppSettingsManager>()
+            .sub_settings("remotes")
+            .unwrap();
+        let mut next = record.clone();
+        next["bisyncConfigs"]["Preview"]["rclone"]["dry_run"] = json!(false);
+        live_config.set("drive", &next).unwrap();
+        let normal_first_run = run("Preview", false).await;
+        assert_eq!(
+            normal_first_run.status,
+            JobStatus::Failed,
+            "{:?}",
+            normal_first_run.error
+        );
+        assert!(normal_first_run.error.unwrap().contains("bisync aborted"));
+        assert!(normal_first_run.request.is_some());
     }
 
     #[tokio::test]
@@ -1596,6 +2150,7 @@ mod batch_tests {
             params: common,
         };
         let params = ProfileParams {
+            resync: None,
             remote_name: "drive".into(),
             profile_name: "default".into(),
             backend_name: None,
@@ -1684,6 +2239,7 @@ mod tests {
 
     fn special_params(operation: OperationType, dry_run: bool) -> GenericTransferParams {
         GenericTransferParams {
+            resync: None,
             source: "source:photos".into(),
             dest: "target:backup/photos.zip".into(),
             rclone_config: json!({"format": "zip", "prefix": "my files", "fullPath": true}),
@@ -1907,6 +2463,7 @@ mod tests {
     #[test]
     fn test_sync_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "src:".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({
@@ -1940,6 +2497,7 @@ mod tests {
     #[test]
     fn test_bisync_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "path1".to_string(),
             dest: "path2".to_string(),
             rclone_config: json!({
@@ -1958,7 +2516,65 @@ mod tests {
 
         assert_eq!(obj.get("path1").unwrap(), "path1");
         assert_eq!(obj.get("path2").unwrap(), "path2");
-        assert_eq!(obj.get("resync").unwrap(), true);
+        assert!(obj.get("resync").is_none());
+    }
+
+    #[test]
+    fn explicit_bisync_only_falls_back_to_a_valid_operation_preference() {
+        use crate::utils::types::remotes::BisyncResyncMode;
+        let mut params = GenericTransferParams {
+            resync: Some(BisyncResyncOptions {
+                backend_name: "Local".into(),
+                path1: "/local".into(),
+                path2: "drive:".into(),
+                dry_run: false,
+                mode: None,
+            }),
+            source: "/local".into(),
+            dest: "drive:".into(),
+            rclone_config: json!({}),
+            filter_options: None,
+            backend_options: Some(HashMap::from([("resyncMode".into(), json!("larger"))])),
+            runtime_remote_options: None,
+            transfer_type: OperationType::Bisync,
+            is_dir: true,
+            dry_run: Some(false),
+        };
+        for (saved, expected) in [
+            (json!({}), Value::Null),
+            (
+                json!({"_config": {"resyncMode": " NEWER "}}),
+                json!("newer"),
+            ),
+            (
+                json!({"resyncMode": "none", "options": {"resyncMode": "path2"}}),
+                Value::Null,
+            ),
+            (json!({"resyncMode": ""}), Value::Null),
+        ] {
+            params.rclone_config = saved;
+            let body = params.to_rclone_body(false).unwrap();
+            assert_eq!(body["resync"], true);
+            assert_eq!(body["resyncMode"], expected);
+            assert!(body["_config"].get("resyncMode").is_none());
+        }
+        params.rclone_config = json!({"resync_mode": "unknown"});
+        assert!(
+            params
+                .to_rclone_body(false)
+                .unwrap_err()
+                .contains("resyncMode")
+        );
+        params.resync.as_mut().unwrap().mode = Some(BisyncResyncMode::Older);
+        assert_eq!(params.to_rclone_body(false).unwrap()["resyncMode"], "older");
+        params.resync = None;
+        assert!(
+            params
+                .to_rclone_body(false)
+                .unwrap()
+                .get("resyncMode")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1983,6 +2599,7 @@ mod tests {
             }
             config.insert("createEmptySrcDirs".to_string(), json!(true));
             let params = GenericTransferParams {
+                resync: None,
                 source: "src:".to_string(),
                 dest: "dst:".to_string(),
                 rclone_config: Value::Object(config),
@@ -2006,6 +2623,7 @@ mod tests {
     #[test]
     fn test_sync_body_generation_with_runtime_remote_overrides() {
         let params = GenericTransferParams {
+            resync: None,
             source: "srcRemote:bucket/a".to_string(),
             dest: "dstRemote:bucket/b".to_string(),
             rclone_config: json!({}),
@@ -2034,6 +2652,7 @@ mod tests {
     #[test]
     fn inline_local_windows_file_copy_preserves_snapshot_parent_and_dry_run() {
         let params = GenericTransferParams {
+            resync: None,
             source: r":local,copy_links=false,links=false,no_check_updated=false:C:\ProgramData\VSS\snapshot\Žlté\file.txt".into(),
             dest: "NAS:backup".into(),
             rclone_config: json!({}),
@@ -2058,6 +2677,7 @@ mod tests {
     #[test]
     fn test_file_copy_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "src:file.txt".to_string(),
             dest: "dst:backup/".to_string(),
             rclone_config: json!({}),
@@ -2082,6 +2702,7 @@ mod tests {
     #[test]
     fn test_file_copy_body_generation_failure() {
         let params = GenericTransferParams {
+            resync: None,
             source: "::invalid".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({}),
@@ -2103,6 +2724,7 @@ mod tests {
     #[test]
     fn operations_that_are_not_transfers_are_refused_instead_of_sent_without_an_endpoint() {
         let params = GenericTransferParams {
+            resync: None,
             source: "a:".into(),
             dest: "b:".into(),
             rclone_config: json!({}),
@@ -2131,6 +2753,7 @@ mod tests {
     #[test]
     fn test_file_move_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "src:file.txt".to_string(),
             dest: "dst:backup/".to_string(),
             rclone_config: json!({}),
@@ -2155,6 +2778,7 @@ mod tests {
     #[test]
     fn test_body_generation_with_filters_and_backend_config_merge() {
         let params = GenericTransferParams {
+            resync: None,
             source: "src:".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({
@@ -2199,6 +2823,7 @@ mod tests {
     #[test]
     fn test_delete_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "src:/folder/to/delete".to_string(),
             dest: "".to_string(),
             rclone_config: json!({}),
@@ -2652,6 +3277,7 @@ mod tests {
         for (filtered, filter_key) in [(false, "exclude"), (true, "exclude"), (true, "ExcludeRule")]
         {
             let params = GenericTransferParams {
+                resync: None,
                 source: source.to_str().unwrap().into(),
                 dest: "encrypted:".into(),
                 rclone_config: json!({}),
@@ -2676,6 +3302,7 @@ mod tests {
     #[test]
     fn test_copyurl_body_generation() {
         let params = GenericTransferParams {
+            resync: None,
             source: "https://example.com/file.zip".to_string(),
             dest: "dst:Downloads".to_string(),
             rclone_config: json!({
@@ -2703,6 +3330,7 @@ mod tests {
     fn test_resolve_dry_run_explicit_and_auto_detect() {
         // Explicit true override
         let explicit_true = GenericTransferParams {
+            resync: None,
             source: "src:".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({}),
@@ -2717,6 +3345,7 @@ mod tests {
 
         // Explicit false override takes precedence over config
         let explicit_false = GenericTransferParams {
+            resync: None,
             source: "src:".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({ "dryRun": true }),
@@ -2731,6 +3360,7 @@ mod tests {
 
         // Auto-detect for Bisync from rclone_config
         let bisync_detected = GenericTransferParams {
+            resync: None,
             source: "p1".to_string(),
             dest: "p2".to_string(),
             rclone_config: json!({ "dry_run": true }),
@@ -2745,6 +3375,7 @@ mod tests {
 
         // Auto-detect for Sync from backend_options
         let sync_detected = GenericTransferParams {
+            resync: None,
             source: "src:".to_string(),
             dest: "dst:".to_string(),
             rclone_config: json!({}),
@@ -2761,6 +3392,7 @@ mod tests {
     #[test]
     fn test_dry_run_payload_injection_for_bisync() {
         let params = GenericTransferParams {
+            resync: None,
             source: "remote:p1".to_string(),
             dest: "local:/p2".to_string(),
             rclone_config: json!({ "resync": true }),
@@ -2777,10 +3409,9 @@ mod tests {
 
         assert_eq!(obj.get("path1").unwrap(), "remote:p1");
         assert_eq!(obj.get("path2").unwrap(), "local:/p2");
-        // One name reaches rclone: the flat `dry_run`.
-        assert!(obj.get("dryRun").is_none());
+        assert_eq!(obj["dryRun"], true);
         assert_eq!(obj.get("dry_run").unwrap(), true);
-        assert_eq!(obj.get("resync").unwrap(), true);
+        assert!(obj.get("resync").is_none());
         assert!(obj.get("_config").and_then(|c| c.get("DryRun")).is_none());
     }
 

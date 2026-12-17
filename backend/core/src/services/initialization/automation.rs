@@ -96,6 +96,7 @@ impl AutostartTasks {
                                 quick_run,
                                 None,
                                 execution,
+                                None,
                             )
                             .await?;
                             // A serve is no job, so it is done once it runs.

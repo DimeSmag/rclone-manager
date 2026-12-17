@@ -3,7 +3,7 @@
     <app-app-detail
       mode="quickRun"
       [quickRun]="qr"
-      (startJob)="startQuickRun(qr.id)"
+      (startJob)="startQuickRun(qr.id, $event)"
       (stopJob)="stopQuickRun(qr.id)"
       (openRemoteConfigModal)="editQuickRun(qr.id)"
       (openInFiles)="openInFiles($event)"

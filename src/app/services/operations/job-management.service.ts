@@ -12,6 +12,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { TauriBaseService } from '../infrastructure/platform/tauri-base.service';
 import {
   BatchApiLabel,
+  BisyncResyncOptions,
   GlobalStats,
   JobInfo,
   JobActionType,
@@ -371,6 +372,7 @@ export class JobManagementService extends TauriBaseService {
       source?: Origin;
       noCache?: boolean;
       backendName?: string;
+      resync?: BisyncResyncOptions;
     }
   ): Promise<number> {
     const lowercaseType = transferType.toLowerCase();

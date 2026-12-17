@@ -95,8 +95,9 @@ export class QuickRunWorkspaceComponent {
     this.quickRunService.select(qr.id);
   }
 
-  startQuickRun(id: string): void {
-    void this.quickRunService.start(id);
+  startQuickRun(id: string, event?: StartJobEvent): void {
+    if (event?.resync && (event.quickRunId !== id || this.selected()?.id !== id)) return;
+    void this.quickRunService.start(id, event?.resync);
   }
 
   stopQuickRun(id: string): void {
@@ -125,7 +126,14 @@ export class QuickRunWorkspaceComponent {
   }
 
   onStartRemoteJob(event: StartJobEvent): void {
-    void this.remoteFacade.startJob(event.remoteName, event.type, event.profileName, 'dashboard');
+    void this.remoteFacade.startJob(
+      event.remoteName,
+      event.type,
+      event.profileName,
+      'dashboard',
+      undefined,
+      event.resync
+    );
   }
 
   onStopRemoteJob(event: StopJobEvent): void {

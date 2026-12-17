@@ -79,7 +79,7 @@ pub async fn create_workflow(
 
     let now = Utc::now().to_rfc3339();
 
-    let record = WorkflowDefinition {
+    let mut record = WorkflowDefinition {
         id,
         name: workflow.name,
         description: workflow.description,
@@ -92,6 +92,7 @@ pub async fn create_workflow(
         last_executed_at: None,
     };
 
+    normalize_bisync_nodes(&mut record);
     save_workflow_record(&manager, &record)?;
     refresh_after_change(&app, &record.id).await?;
     Ok(record)
@@ -122,6 +123,7 @@ pub async fn update_workflow(
     existing.show_on_tray = workflow.show_on_tray;
     existing.updated_at = Some(Utc::now().to_rfc3339());
 
+    normalize_bisync_nodes(&mut existing);
     save_workflow_record(&manager, &existing)?;
     refresh_after_change(&app, &existing.id).await?;
     Ok(existing)
@@ -244,6 +246,17 @@ pub fn find_unique_name(existing_names: &HashSet<String>, base_name: &str) -> St
     }
 }
 
+fn normalize_bisync_nodes(workflow: &mut WorkflowDefinition) {
+    for node in &mut workflow.nodes {
+        if node.kind() == NodeKind::Operation(crate::utils::types::remotes::OperationType::Bisync) {
+            crate::utils::json_helpers::normalize_bisync_config(&mut node.config);
+            if let Some(config) = node.config.get_mut("config") {
+                crate::utils::json_helpers::normalize_bisync_config(config);
+            }
+        }
+    }
+}
+
 pub fn get_all_workflows(manager: &AppSettingsManager) -> Result<Vec<WorkflowDefinition>, String> {
     let sub = manager
         .sub_settings(SUB_WORKFLOWS)
@@ -252,6 +265,7 @@ pub fn get_all_workflows(manager: &AppSettingsManager) -> Result<Vec<WorkflowDef
     let values = sub.get_all_values().map_err(|error| error.to_string())?;
     let mut list: Vec<WorkflowDefinition> =
         crate::utils::json_helpers::decode_valid(values, "workflow");
+    list.iter_mut().for_each(normalize_bisync_nodes);
     list.sort_by_cached_key(|a| a.name.to_lowercase());
     Ok(list)
 }
@@ -265,7 +279,10 @@ pub fn get_workflow_by_id(
         .map_err(|e| e.to_string())?;
 
     match sub.get::<WorkflowDefinition>(id) {
-        Ok(wf) => Ok(Some(wf)),
+        Ok(mut wf) => {
+            normalize_bisync_nodes(&mut wf);
+            Ok(Some(wf))
+        }
         Err(rcman::Error::SubSettingsEntryNotFound(_)) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
@@ -340,6 +357,86 @@ mod tests {
             .expect("Failed to register workflows sub-settings");
 
         (temp_dir, manager)
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_edit_clean_bisync_nodes_but_leave_rc_nodes_as_written() {
+        use crate::rclone::{backend::BackendManager, state::automations::AutomationsCache};
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+        use serde_json::json;
+        let (_dir, manager) = test_manager();
+        manager
+            .register_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs"))
+            .unwrap();
+        let raw = json!({"remoteName":"drive", "config":{"rclone":{
+            "path1":"/a", "path2":"drive:a", "resync":true, "_config":{"resyncMode":"NEWER"}
+        }}});
+        let rc = json!({"command":"sync/bisync", "params":{"resync":true}});
+        let workflow = WorkflowDefinition {
+            id: "legacy".into(),
+            name: "Daily".into(),
+            nodes: vec![
+                WorkflowNode {
+                    id: "bisync".into(),
+                    node_type: "bisync".into(),
+                    config: raw.clone(),
+                    ..Default::default()
+                },
+                WorkflowNode {
+                    id: "rc".into(),
+                    node_type: "rc_command".into(),
+                    config: rc.clone(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let store = manager.sub_settings(SUB_WORKFLOWS).unwrap();
+        store.set(&workflow.id, &workflow).unwrap();
+        let app = AppHandle::default();
+        app.manage(manager);
+        let manager = app.state::<AppSettingsManager>();
+        app.manage(BackendManager::new());
+        app.manage(AutomationsCache::new());
+        app.manage(RuntimeTasks::default());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+        let expected = json!({"remoteName":"drive", "config":{"rclone":{
+            "path1":"/a", "path2":"drive:a", "resyncMode":"newer"
+        }}});
+        assert_eq!(
+            get_all_workflows(&manager).unwrap()[0].nodes[0].config,
+            expected
+        );
+        assert_eq!(store.get::<WorkflowDefinition>("legacy").unwrap(), workflow);
+        let duplicate = duplicate_workflow(app.clone(), "legacy".into())
+            .await
+            .unwrap();
+        assert_eq!(duplicate.nodes[0].config, expected);
+        assert_eq!(duplicate.nodes[1].config, rc);
+        assert_eq!(
+            store.get::<WorkflowDefinition>(&duplicate.id).unwrap(),
+            duplicate
+        );
+        let edited = update_workflow(
+            app,
+            WorkflowInput {
+                id: Some("legacy".into()),
+                name: workflow.name,
+                description: None,
+                nodes: workflow.nodes,
+                edges: vec![],
+                viewport: Default::default(),
+                show_on_tray: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(edited.nodes[0].config, expected);
+        assert_eq!(edited.nodes[1].config, rc);
+        assert_eq!(store.get::<WorkflowDefinition>("legacy").unwrap(), edited);
     }
 
     #[tokio::test]

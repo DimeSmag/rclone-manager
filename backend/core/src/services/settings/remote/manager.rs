@@ -226,7 +226,11 @@ fn rename_saved_dry_runs(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
-fn promote_options(profile: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+fn promote_options(
+    profile: &mut serde_json::Map<String, Value>,
+    keys: &[&str],
+    keep_existing_config: bool,
+) {
     if let Some(mut options) = profile.remove("options")
         && let Some(opts_obj) = options.as_object_mut()
     {
@@ -236,7 +240,13 @@ fn promote_options(profile: &mut serde_json::Map<String, Value>, keys: &[&str]) 
             }
         }
         if !opts_obj.is_empty() {
-            profile.insert("_config".to_string(), Value::Object(opts_obj.clone()));
+            if keep_existing_config
+                && let Some(config) = profile.get_mut("_config").and_then(Value::as_object_mut)
+            {
+                config.extend(std::mem::take(opts_obj));
+            } else {
+                profile.insert("_config".into(), Value::Object(std::mem::take(opts_obj)));
+            }
         }
     }
 }
@@ -260,7 +270,7 @@ fn migrate_profiles_format(obj: &mut serde_json::Map<String, Value>) {
                     if let Some(dest) = p_obj.remove("dest") {
                         p_obj.insert("dstFs".to_string(), dest);
                     }
-                    promote_options(p_obj, &["createEmptySrcDirs", "deleteEmptySrcDirs"]);
+                    promote_options(p_obj, &["createEmptySrcDirs", "deleteEmptySrcDirs"], false);
                 }
             }
         }
@@ -269,6 +279,7 @@ fn migrate_profiles_format(obj: &mut serde_json::Map<String, Value>) {
     // 2. Bisync
     if let Some(configs) = obj.get_mut("bisyncConfigs").and_then(|v| v.as_object_mut()) {
         for profile in configs.values_mut() {
+            crate::utils::json_helpers::normalize_bisync_config(profile);
             if let Some(p_obj) = profile.as_object_mut() {
                 if p_obj.contains_key("app") || p_obj.contains_key("rclone") {
                     continue;
@@ -283,8 +294,6 @@ fn migrate_profiles_format(obj: &mut serde_json::Map<String, Value>) {
                     p_obj,
                     &[
                         "dryRun",
-                        "resync",
-                        "resyncMode",
                         "checkAccess",
                         "checkFilename",
                         "maxDelete",
@@ -309,6 +318,7 @@ fn migrate_profiles_format(obj: &mut serde_json::Map<String, Value>) {
                         "backupDir2",
                         "noCleanup",
                     ],
+                    true,
                 );
             }
         }
@@ -744,7 +754,7 @@ mod tests {
         assert_eq!(rclone["path2"], "remote:path2");
         assert_eq!(rclone["dry_run"], true);
         assert!(rclone.get("dryRun").is_none());
-        assert_eq!(rclone["resync"], true);
+        assert!(rclone.get("resync").is_none());
         assert_eq!(rclone["maxDelete"], 50);
         assert_eq!(rclone["_config"]["customFlag"], "hello");
         // dryRun, resync, checkAccess, maxDelete should NOT be in _config

@@ -78,7 +78,7 @@ fn dispatch(app: &AppHandle, action: TrayAction) {
         }
         TrayAction::StartQuickRun(id) => run_action(
             format!("start quick run {id}"),
-            quick_run::start_quick_run(app.clone(), id),
+            quick_run::start_quick_run(app.clone(), id, None),
         ),
         TrayAction::StopQuickRun(id) => run_action(
             format!("stop quick run {id}"),
@@ -124,6 +124,7 @@ fn dispatch(app: &AppHandle, action: TrayAction) {
 
 fn profile_params(remote_name: &str, profile_name: &str) -> ProfileParams {
     ProfileParams {
+        resync: None,
         remote_name: remote_name.to_string(),
         profile_name: profile_name.to_string(),
         backend_name: None,

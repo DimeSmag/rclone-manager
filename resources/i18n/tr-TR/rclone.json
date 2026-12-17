@@ -1119,10 +1119,6 @@
     "title": "Boş Kaynak Dizinleri Sil",
     "help": "Taşıma sonrası boş kaynak dizinleri sil."
   },
-  "resync": {
-    "title": "Yeniden Senkronizasyon",
-    "help": "Yeniden senkronizasyon çalıştırmasını gerçekleştirir."
-  },
   "force": {
     "title": "Zorla",
     "help": "--max-delete güvenlik kontrolünü atla ve senkronizasyonu çalıştır."
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Yeniden Eşitleme Modu",
-    "help": "Yeniden eşitleme sırasında tercih edilecek sürüm: path1, path2, daha yeni, daha eski, daha büyük, daha küçük (varsayılan: --resync varsa path1, aksi takdirde yeniden eşitleme yok için none)"
+    "help": "“Yeniden Senkronize Et” eylemi seçildiğinde tercih edilecek sürüm. Tercih yalnızca o çalıştırmada geçerlidir. Tercih belirtilmezse Yol 1 kullanılır."
   },
   "compare": {
     "title": "Karşılaştır",

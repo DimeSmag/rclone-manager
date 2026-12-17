@@ -1119,10 +1119,6 @@
     "title": "Eliminar directorios de origen vacíos",
     "help": "Eliminar directorios de origen vacíos después de mover."
   },
-  "resync": {
-    "title": "Resincronizar",
-    "help": "Realiza la resincronización."
-  },
   "force": {
     "title": "Forzar",
     "help": "Omitir la comprobación de seguridad de --max-delete y ejecutar la sincronización."
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Modo de Resincronización",
-    "help": "Durante la resincronización, prefiere la versión que sea: path1, path2, más nueva, más antigua, más grande, más pequeña (por defecto: path1 si --resync, de lo contrario none para no resincronizar)"
+    "help": "Versión preferida al elegir «Resincronizar». La preferencia solo se usa en esa ejecución. Si no hay preferencia, se usa la ruta 1."
   },
   "compare": {
     "title": "Comparar",

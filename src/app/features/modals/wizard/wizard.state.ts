@@ -6,6 +6,8 @@ import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { TranslateService } from '@ngx-translate/core';
 import { getOperationDef, tabOfOperation } from '@app/types';
 import type {
+  BisyncResyncMode,
+  BisyncResyncOptions,
   CronValidationResponse,
   PillTone,
   PrimaryActionType,
@@ -13,6 +15,7 @@ import type {
 } from '@app/types';
 import * as pathUtils from 'src/app/shared/utils/path.utils';
 import { describeCron } from 'src/app/services/i18n/cron-locale.mapper';
+import { BackendService } from 'src/app/services/infrastructure/system/backend.service';
 import { RemoteFacadeService } from 'src/app/services/facade/remote-facade.service';
 import { NavigationHistoryService } from 'src/app/services/ui/navigation-history.service';
 import { NavigationDispatcherService } from 'src/app/services/ui/navigation-dispatcher.service';
@@ -94,8 +97,9 @@ const PREVIEW_LIST = 50;
 type PreviewState =
   | { readonly state: 'idle' }
   | { readonly state: 'running'; readonly executeId?: string }
+  | { readonly state: 'cancelling' }
   | { readonly state: 'done'; readonly result: PreviewResult }
-  | { readonly state: 'failed' };
+  | { readonly state: 'failed'; readonly cleanupError?: string };
 
 /** The order the review lists effects in: what can lose files, then what is new, then what is safe. */
 const EFFECT_RANK: Readonly<Record<EffectTone, number>> = { warn: 0, info: 1, safe: 2 };
@@ -117,6 +121,7 @@ export class WizardState {
     optional: true,
   });
   private readonly service = inject(WizardService);
+  private readonly backend = inject(BackendService);
   private readonly remoteFacade = inject(RemoteFacadeService);
   private readonly navigation = inject(NavigationDispatcherService);
   private readonly quickRunService = inject(QuickRunService);
@@ -515,7 +520,22 @@ export class WizardState {
   }
 
   // ── Preview and result ───────────────────────────────────────────────────
+  readonly initialResyncMode = signal<BisyncResyncMode>('path1');
+  readonly reviewBackend = signal(this.backend.activeBackend());
+  readonly reviewTargetChanged = computed(
+    () => this.reviewBackend() !== this.backend.activeBackend()
+  );
+  private previewAbort?: AbortController;
+  private previewTask?: Promise<void>;
   readonly preview = signal<PreviewState>({ state: 'idle' });
+  readonly previewBlocksStart = computed(() => {
+    const state = this.preview();
+    return (
+      state.state === 'running' ||
+      state.state === 'cancelling' ||
+      (state.state === 'failed' && !!state.cleanupError)
+    );
+  });
   readonly previewResult = computed(() => {
     const p = this.preview();
     return p.state === 'done' ? p.result : null;
@@ -608,7 +628,13 @@ export class WizardState {
       this.depth();
       untracked(() => this.syncLayers());
     });
+    effect(() => {
+      if (this.step() === 'review' && (this.reviewTargetChanged() || this.settingsOpen())) {
+        untracked(() => void this.cancelPreview());
+      }
+    });
     inject(DestroyRef).onDestroy(() => {
+      this.previewAbort?.abort();
       while (this.layers.length) this.layers.pop()?.();
       clearTimeout(this.portTimer);
     });
@@ -709,6 +735,10 @@ export class WizardState {
   }
 
   selectRemote(name: string): void {
+    if (name !== this.remoteName()) {
+      this.initialResyncMode.set('path1');
+      void this.cancelPreview();
+    }
     this.remoteName.set(name);
     this.cloud.set({});
     if (!name) return;
@@ -723,7 +753,8 @@ export class WizardState {
   chooseGoal(id: WizardGoalId): void {
     this.goalId.set(id);
     this.answers.set({});
-    this.preview.set({ state: 'idle' });
+    this.initialResyncMode.set('path1');
+    void this.cancelPreview();
     this.step.set('question');
     // A goal without questions goes straight on.
     if (this.question() === null) this.proceed();
@@ -804,10 +835,12 @@ export class WizardState {
         return;
       }
       case 'when':
+        this.initialResyncMode.set('path1');
         this.step.set('where');
         return;
       case 'review':
-        this.preview.set({ state: 'idle' });
+        void this.cancelPreview();
+        if (!this.hasWhen()) this.initialResyncMode.set('path1');
         this.step.set(this.hasWhen() ? 'when' : 'where');
         return;
       default:
@@ -975,13 +1008,15 @@ export class WizardState {
   /** From the folders to the schedule, or straight to the review when nothing can be scheduled. */
   afterWhere(): void {
     if (!this.whereValid()) return;
-    this.preview.set({ state: 'idle' });
+    void this.cancelPreview();
+    this.reviewBackend.set(this.backend.activeBackend());
     this.step.set(this.hasWhen() ? 'when' : 'review');
   }
 
   toReview(): void {
     if (!this.scheduleValid()) return;
-    this.preview.set({ state: 'idle' });
+    void this.cancelPreview();
+    this.reviewBackend.set(this.backend.activeBackend());
     this.step.set('review');
   }
 
@@ -1096,40 +1131,81 @@ export class WizardState {
     );
   }
 
-  async runPreview(): Promise<void> {
-    const input = this.buildInput();
-    if (!input) return;
-    this.preview.set({ state: 'running' });
-    try {
-      const result = await this.service.preview(
-        input,
-        this.translate.instant('modals.wizard.preview.runName', { name: input.name }),
-        executeId => this.preview.set({ state: 'running', executeId })
-      );
-      if (this.preview().state === 'running') {
-        this.openPreview(result);
-      }
-    } catch (error) {
-      console.error('[Wizard] The dry run failed:', error);
-      if (this.preview().state === 'running') this.preview.set({ state: 'failed' });
-    }
+  setInitialResyncMode(mode: BisyncResyncMode): void {
+    if (mode === this.initialResyncMode()) return;
+    this.initialResyncMode.set(mode);
+    void this.cancelPreview();
   }
 
-  private openPreview(result: PreviewResult | null): void {
-    if (!result) {
-      this.preview.set({ state: 'failed' });
-      return;
-    }
-    this.preview.set({ state: 'done', result });
+  private initialResync(input: QuickRunInput, dryRun: boolean): BisyncResyncOptions | undefined {
+    if (!this.plan()?.firstRunResync) return undefined;
+    const { path1, path2 } = input.config.rclone;
+    if (typeof path1 !== 'string' || typeof path2 !== 'string') return undefined;
+    return {
+      backendName: this.reviewBackend(),
+      path1,
+      path2,
+      dryRun,
+      mode: this.initialResyncMode(),
+    };
+  }
+
+  async runPreview(): Promise<void> {
+    if (this.step() !== 'review' || this.previewBlocksStart() || this.reviewTargetChanged()) return;
+    const input = this.buildInput();
+    if (!input) return;
+    const controller = new AbortController();
+    this.previewAbort = controller;
+    this.preview.set({ state: 'running' });
+    let next: PreviewState = { state: 'failed' };
+    this.previewTask = this.service
+      .preview(
+        input,
+        this.translate.instant('modals.wizard.preview.runName', { name: input.name }),
+        executeId => {
+          if (!controller.signal.aborted) this.preview.set({ state: 'running', executeId });
+        },
+        { signal: controller.signal, resync: this.initialResync(input, true) }
+      )
+      .then(result => {
+        if (controller.signal.aborted) next = { state: 'idle' };
+        else if (result) next = { state: 'done', result };
+      })
+      .catch(error => {
+        console.error('[Wizard] The dry run failed:', error);
+        const cleanupError =
+          error instanceof Error && error.message === 'modals.bisyncResync.previewCleanupFailed'
+            ? error.message
+            : controller.signal.aborted
+              ? 'modals.bisyncResync.previewCancelFailed'
+              : undefined;
+        if (cleanupError) {
+          next = { state: 'failed', cleanupError };
+          if (this.step() !== 'review')
+            this.notifications.showError(this.translate.instant(cleanupError));
+        }
+      })
+      .finally(() => {
+        this.previewAbort = undefined;
+        this.previewTask = undefined;
+        if (controller.signal.aborted && next.state === 'done') next = { state: 'idle' };
+        this.preview.set(next);
+      });
+    await this.previewTask;
   }
 
   async cancelPreview(): Promise<void> {
-    const p = this.preview();
-    this.preview.set({ state: 'idle' });
-    if (p.state === 'running' && p.executeId) await this.service.cancel(p.executeId);
+    if (!this.previewAbort) {
+      if (!this.previewBlocksStart()) this.preview.set({ state: 'idle' });
+      return;
+    }
+    this.preview.set({ state: 'cancelling' });
+    this.previewAbort.abort();
+    await this.previewTask;
   }
 
   async apply(): Promise<void> {
+    if (this.step() !== 'review' || this.previewBlocksStart() || this.reviewTargetChanged()) return;
     const p = this.plan();
     const input = this.buildInput();
     if (!p || !input) return;
@@ -1140,6 +1216,7 @@ export class WizardState {
     try {
       const result = await this.service.apply(input, p, {
         destination: this.destination(),
+        resync: this.initialResync(input, input.config.rclone['dry_run'] === true),
         startOnLogin: this.offersStartOnLogin() && this.startOnLogin(),
         onStarted: id => this.workingExecuteId.set(id),
       });
@@ -1312,7 +1389,8 @@ export class WizardState {
     this.goalId.set(null);
     this.answers.set({});
     this.result.set(null);
-    this.preview.set({ state: 'idle' });
+    this.initialResyncMode.set('path1');
+    void this.cancelPreview();
     this.step.set('goal');
   }
 
@@ -1331,6 +1409,7 @@ export class WizardState {
   }
 
   close(): void {
+    this.previewAbort?.abort();
     this.dialogRef.close();
   }
 }

@@ -1,6 +1,7 @@
 import { TitleCasePipe } from '@angular/common';
 import {
   Component,
+  DestroyRef,
   inject,
   computed,
   input,
@@ -20,7 +21,12 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatTabsModule } from '@angular/material/tabs';
 import { FormatTimePipe } from '@app/pipes';
 import { CdkMenuModule } from '@angular/cdk/menu';
-import { extractProfileSource, extractProfileDest, getRcloneCfg } from 'src/app/shared/utils';
+import {
+  deepEqual,
+  extractProfileSource,
+  extractProfileDest,
+  getRcloneCfg,
+} from 'src/app/shared/utils';
 import {
   CompletedTransfer,
   GlobalStats,
@@ -52,6 +58,8 @@ import {
   ACTION_ANIMATION_CLASS,
   AppConfig,
   BisyncConfig,
+  BisyncResyncMode,
+  BisyncResyncOptions,
   ProfileConfig,
   StartJobEvent,
   StopJobEvent,
@@ -74,6 +82,10 @@ import {
 } from '@app/types';
 import { findProfileKey } from 'src/app/services/remote/utils/remote-config.utils';
 import { BackendTranslationService } from 'src/app/services/i18n/backend-translation.service';
+import {
+  BisyncResyncDialogData,
+  BisyncResyncModalComponent,
+} from 'src/app/shared/modals/bisync-resync-modal/bisync-resync-modal.component';
 import { MatDialog } from '@angular/material/dialog';
 import {
   FILE_REPORT_OPERATIONS,
@@ -115,7 +127,8 @@ const LEGACY_DRY_RUN = ['dryRun', 'DryRun'] as const;
 /** Whether options ask for a dry run, under any name it was saved under. */
 function dryRunOf(options: unknown): boolean {
   const saved = (options ?? {}) as Record<string, unknown>;
-  return !!(saved['dry_run'] ?? saved['dryRun'] ?? saved['DryRun']);
+  const config = saved['_config'] as Record<string, unknown> | undefined;
+  return (saved['dry_run'] ?? saved['dryRun'] ?? saved['DryRun'] ?? config?.['DryRun']) === true;
 }
 
 /** `options` with the dry run as `dry_run` (left out when `value` is undefined), and no older name. */
@@ -183,6 +196,7 @@ export class AppDetailComponent {
   private readonly formatTime = inject(FormatTimePipe);
   private readonly localStorage = inject(LocalStorageService);
   private readonly dialog = inject(MatDialog);
+  private readonly destroyRef = inject(DestroyRef);
   private readonly modalService = inject(ModalService);
   private readonly automationService = inject(AutomationService);
   private readonly backendService = inject(BackendService);
@@ -466,15 +480,6 @@ export class AppDetailComponent {
     return JOB_REPORT_KEYS.filter(key => rclone?.[key] === true);
   });
   readonly isFileReport = computed(() => this.activeReports().length > 0);
-
-  readonly isResync = computed(() => {
-    if (this.currentOpType() !== 'bisync') return false;
-    if (this.mode() === 'quickRun') {
-      return !!this.quickRun()?.config?.rclone?.['resync'];
-    }
-    const profiles = this.getProfileConfigMap<BisyncConfig>('bisync');
-    return !!profiles?.[this.selectedProfile()]?.rclone?.resync;
-  });
 
   // --- Derived: Live Data (from service) ---
   /** The shown job's stats with its file rows, which the job list leaves out of a finished job. */
@@ -782,6 +787,11 @@ export class AppDetailComponent {
    * request when the main menu was not open, so it is read when it appears, too.
    */
   constructor() {
+    this.destroyRef.onDestroy(() => this.resyncDialog()?.close());
+    effect(() => {
+      const dialog = this.resyncDialog();
+      if (dialog && !deepEqual(dialog.target, this.resyncTarget())) dialog.close();
+    });
     effect(() => {
       const request = this.uiState.profileRequest();
       if (
@@ -1000,28 +1010,72 @@ export class AppDetailComponent {
     } as Partial<RemoteSettings>);
   }
 
-  async toggleResync(): Promise<void> {
-    if (this.currentOpType() !== 'bisync') return;
-
-    if (this.mode() === 'quickRun') {
-      await this.updateQuickRunRclone(rclone => {
-        rclone['resync'] = !rclone['resync'];
-      });
-      return;
+  private readonly resyncTarget = computed(() => {
+    if (this.currentOpType() !== 'bisync') return null;
+    const control = this.controlConfigs()[0];
+    if (!control?.profileName || control.isActive || control.isLoading) return null;
+    const quickRun = this.mode() === 'quickRun' ? this.quickRun() : null;
+    const remoteName = quickRun?.remoteName ?? this.selectedRemote().name;
+    const config =
+      quickRun?.config ?? this.getProfileConfigMap<ProfileConfig>('bisync')?.[control.profileName];
+    const rclone =
+      getRcloneCfg(config) ?? (quickRun?.config as Record<string, unknown> | undefined);
+    const path1 = extractProfileSource(rclone);
+    const path2 = extractProfileDest(rclone);
+    if (typeof path1 !== 'string' || !path1.trim() || typeof path2 !== 'string' || !path2.trim()) {
+      return null;
     }
 
-    const profile = this.selectedProfile();
-    const profiles = this.getProfileConfigMap<BisyncConfig>('bisync') ?? {};
-    const existing = profiles[profile];
+    const options: BisyncResyncOptions = {
+      backendName: this.backendService.activeBackend(),
+      path1,
+      path2,
+      dryRun: dryRunOf(rclone),
+    };
+    return {
+      options,
+      preference: rclone?.['resyncMode'],
+      remoteName,
+      profileName: control.profileName,
+      quickRunId: quickRun?.id,
+    };
+  });
 
-    await this.remoteFacade.updateRemoteSettings(this.selectedRemote().name, {
-      bisyncConfigs: {
-        ...profiles,
-        [profile]: {
-          ...existing,
-          rclone: { ...existing?.rclone, resync: !existing?.rclone?.resync },
-        },
+  private readonly resyncDialog = signal<{
+    target: NonNullable<ReturnType<AppDetailComponent['resyncTarget']>>;
+    close: () => void;
+  } | null>(null);
+
+  confirmResync(): void {
+    const target = this.resyncTarget();
+    if (!target || this.resyncDialog()) return;
+
+    const ref = this.dialog.open<
+      BisyncResyncModalComponent,
+      BisyncResyncDialogData,
+      BisyncResyncMode
+    >(BisyncResyncModalComponent, {
+      ...STANDARD_MODAL_SIZE,
+      ariaLabel: this.translate.instant('dashboard.appDetail.resync'),
+      data: {
+        target: target.quickRunId
+          ? target.profileName
+          : `${target.remoteName} · ${target.profileName}`,
+        options: target.options,
+        preference: target.preference,
       },
+    });
+    this.resyncDialog.set({ target, close: () => ref.close() });
+    ref.afterClosed().subscribe(mode => {
+      this.resyncDialog.set(null);
+      if (!mode || this.destroyRef.destroyed || !deepEqual(target, this.resyncTarget())) return;
+      this.startJob.emit({
+        type: 'bisync',
+        remoteName: target.remoteName,
+        profileName: target.profileName,
+        quickRunId: target.quickRunId,
+        resync: { ...target.options, mode },
+      });
     });
   }
 

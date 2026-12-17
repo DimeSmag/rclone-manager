@@ -333,6 +333,24 @@ describe('QuickRunService', () => {
       expect(service.actionInProgress()['qr-1']).toBeUndefined();
     });
 
+    it('passes a one-time resync to start and stops the exact preview job', async () => {
+      invokeSpy.mockResolvedValue([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockResolvedValue({ jobId: 42, executeId: 'exec-1' });
+      const resync = {
+        backendName: 'Local',
+        path1: '/a',
+        path2: 'drive:a',
+        mode: 'path2',
+        dryRun: true,
+      } as const;
+
+      await expect(service.start('qr-1', resync)).resolves.toMatchObject({ jobId: 42 });
+      expect(invokeSpy).toHaveBeenCalledWith('start_quick_run', { quickRunId: 'qr-1', resync });
+      await expect(service.stop('qr-1', 42)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('stop_quick_run', { quickRunId: 'qr-1', jobId: 42 });
+    });
+
     it('start should track actionInProgress during execution', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
