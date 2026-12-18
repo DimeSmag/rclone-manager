@@ -152,7 +152,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (remove_rclone_backend_option, $crate::services::settings::rclone_backend::remove_rclone_backend_option, [block: String, option: String]);
 
             // REMOTE SETTINGS
-            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>, report_automation_error: Option<bool>, backend_revision: Option<String>]);
+            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>, report_automation_error: Option<bool>, backend_revision: Option<String>, wizard_profile: Option<$crate::services::settings::remote::manager::WizardProfileCreate>]);
             (delete_remote_settings, $crate::services::settings::remote::manager::delete_remote_settings, [remote_name: String]);
 
             // BACKUP & RESTORE
@@ -231,7 +231,7 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // QUICK RUNS (FLOW WORKSPACE)
             (list_quick_runs, $crate::services::flow::quick_run::commands::list_quick_runs, []);
-            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>, report_automation_error: Option<bool>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>]);
+            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>, report_automation_error: Option<bool>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>, wizard_save_id: Option<String>]);
             (update_quick_run, $crate::services::flow::quick_run::commands::update_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput]);
             (delete_quick_run, $crate::services::flow::quick_run::commands::delete_quick_run, [quick_run_id: String, backend_name: Option<String>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>]);
             (start_quick_run, $crate::services::flow::quick_run::commands::start_quick_run, [quick_run_id: String, resync: Option<$crate::utils::types::remotes::BisyncResyncOptions>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, execute_id: Option<String>]);

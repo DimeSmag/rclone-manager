@@ -3046,6 +3046,8 @@
       "remoteLabel": "Ktorý cloud?",
       "recommended": "Odporúčané",
       "applyFailed": "Nepodarilo sa to nastaviť. Skontrolujte priečinky a skúste to znova.",
+      "saveUnconfirmed": "Uloženie týchto nastavení sa nepodarilo potvrdiť. Pred ich zmenou to skúste znova.",
+      "saveRecoveryUnavailable": "Pripojenie k serveru sa zmenilo, preto sa uloženie nepodarilo potvrdiť. Zatvorte sprievodcu a skontrolujte, či konfigurácia už existuje.",
       "hello": {
         "created": "{{remote}} je pripravené! Čo s ním chcete robiť?",
         "default": "Čo chcete robiť so svojím cloudom?",

@@ -3,7 +3,14 @@
   <section class="wizard-step">
     <h2 class="wizard-heading">{{ 'modals.wizard.review.heading' | translate }}</h2>
 
-    @if (state.sameSetup(); as same) {
+    @if (state.saveRecoveryUnavailable()) {
+      <app-alert-banner
+        severity="warning"
+        [title]="'modals.wizard.saveRecoveryUnavailable' | translate"
+      />
+    } @else if (state.saveUnconfirmed()) {
+      <app-alert-banner severity="warning" [title]="'modals.wizard.saveUnconfirmed' | translate" />
+    } @else if (state.sameSetup(); as same) {
       <app-alert-banner
         severity="info"
         [title]="'modals.wizard.review.duplicate' | translate: { name: same.name }"
@@ -142,27 +149,31 @@
       </app-alert-banner>
     }
 
-    @if (state.reviewTargetChanged()) {
+    @if (state.reviewTargetChanged() && !state.saveRecoveryUnavailable()) {
       <app-alert-banner
         severity="warning"
         [title]="'backendErrors.operations.bisyncTargetChanged' | translate"
-        [actionLabel]="'common.back' | translate"
+        [actionLabel]="state.saveUnconfirmed() ? '' : ('common.back' | translate)"
         (action)="state.back()"
       />
     }
     @if (p.firstRunResync) {
-      <app-alert-banner severity="info" [title]="'modals.wizard.review.firstRun' | translate" />
+      @if (!state.saveUnconfirmed()) {
+        <app-alert-banner severity="info" [title]="'modals.wizard.review.firstRun' | translate" />
+      }
       <div>
         {{ 'modals.jobDetail.fields.backend' | translate }}
         <strong>{{ state.reviewBackend() }}</strong>
       </div>
-      <app-bisync-resync-mode
-        [mode]="state.initialResyncMode()"
-        (modeChange)="state.setInitialResyncMode($event)"
-      />
+      @if (!state.saveUnconfirmed()) {
+        <app-bisync-resync-mode
+          [mode]="state.initialResyncMode()"
+          (modeChange)="state.setInitialResyncMode($event)"
+        />
+      }
     }
 
-    @if (state.offersStartOnLogin()) {
+    @if (state.offersStartOnLogin() && !state.saveUnconfirmed()) {
       <mat-slide-toggle
         data-tone="accent"
         [checked]="state.startOnLogin()"
@@ -187,7 +198,7 @@
           </button>
         }
       </app-alert-banner>
-    } @else if (p.canPreview || state.previewBlocksStart()) {
+    } @else if ((p.canPreview || state.previewBlocksStart()) && !state.saveUnconfirmed()) {
       <div class="preview-card">
         @switch (pv.state) {
           @case ('idle') {
@@ -372,12 +383,14 @@
       </div>
     }
 
-    @if (state.applyFailed()) {
+    @if (state.applyFailed() && !state.saveUnconfirmed()) {
       <app-alert-banner severity="error" [title]="'modals.wizard.applyFailed' | translate" />
     }
 
-    <button matButton type="button" class="advanced" (click)="state.openAdvanced()">
-      {{ 'modals.wizard.review.advanced' | translate }}
-    </button>
+    @if (!state.saveUnconfirmed()) {
+      <button matButton type="button" class="advanced" (click)="state.openAdvanced()">
+        {{ 'modals.wizard.review.advanced' | translate }}
+      </button>
+    }
   </section>
 }

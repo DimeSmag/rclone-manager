@@ -784,24 +784,36 @@ async fn submit_transfer_batch_inner(
     }
 
     let transport = RoutingTransport::for_backend(app.clone(), backend.clone());
-    let windows = backend_os(&app, &backend).await? == "windows";
-    let mut tasks = Vec::with_capacity(target_pairs.len());
-    for (source, _) in &target_pairs {
-        let transport = transport.as_ref();
-        let runtime_remote_options = common.runtime_remote_options.as_ref();
-        tasks.push(async move {
-            if transfer_type == OperationType::Copyurl {
-                Ok(false)
-            } else {
-                is_directory(transport, source, runtime_remote_options, windows).await
-            }
-        });
-    }
+    let probe_sources = async {
+        let windows = backend_os(&app, &backend).await? == "windows";
+        let mut tasks = Vec::with_capacity(target_pairs.len());
+        for (source, _) in &target_pairs {
+            let transport = transport.as_ref();
+            let runtime_remote_options = common.runtime_remote_options.as_ref();
+            tasks.push(async move {
+                if transfer_type == OperationType::Copyurl {
+                    Ok(false)
+                } else {
+                    is_directory(transport, source, runtime_remote_options, windows).await
+                }
+            });
+        }
+        let dirs = join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, String>((windows, dirs))
+    };
 
-    let dir_results = join_all(tasks)
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
+    let (windows, dir_results) = if metadata.requires_start_confirmation() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), probe_sources)
+            .await
+            .map_err(
+                |error| crate::localized_error!("backendErrors.request.failed", "error" => error),
+            )?
+    } else {
+        probe_sources.await
+    }?;
 
     // Validate that Sync, Bisync, Check and Index do not contain files
     if matches!(
@@ -1683,7 +1695,14 @@ mod batch_tests {
         use crate::services::settings::{AppSettingsManager, schema::AppSettings};
         use tokio::sync::oneshot;
 
-        for (restarted, has_job) in [(false, true), (false, false), (true, true), (true, false)] {
+        for (restarted, submitted_start, has_job, finished, hang) in [
+            (false, false, false, false, false),
+            (false, true, true, false, false),
+            (false, true, true, false, true),
+            (false, true, true, true, false),
+            (true, true, true, false, false),
+            (true, true, false, false, false),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend = Backend::new_remote(
                 "Fixture",
@@ -1732,10 +1751,7 @@ mod batch_tests {
             app.manage(AutomationScheduler::new());
             app.manage(WatcherManager::new());
             app.manage(RcloneState::new(
-                reqwest::Client::builder()
-                    .timeout(Duration::from_secs(3))
-                    .build()
-                    .unwrap(),
+                reqwest::Client::new(),
                 Arc::new(RoutingTransport::new(app.clone())),
             ));
             let preview = || QuickRunPreview {
@@ -1767,6 +1783,7 @@ mod batch_tests {
                     Some(true),
                     preview,
                     Some(backend_revision.clone()),
+                    None,
                 )
             };
             let permanent = create(input.clone(), None).await.unwrap().quick_run.id;
@@ -1867,57 +1884,74 @@ mod batch_tests {
             let (submitted, submission_started) = oneshot::channel();
             let (release_submission, submission_released) = oneshot::channel();
             let server = crate::utils::spawn(async move {
-                let group = if has_job || restarted {
-                    let (stream, path, _) = read_rpc(&listener).await;
-                    assert_eq!(path, "/operations/stat");
-                    respond(stream, "200 OK", json!({"item": {"IsDir": true}})).await;
-                    let (stream, path, body) = read_rpc(&listener).await;
-                    assert_eq!(path, "/job/batch");
-                    assert_eq!(body["inputs"][0]["resync"], true);
-                    assert_eq!(body["_async"], true);
-                    let group = body["_group"].as_str().unwrap().to_owned();
-                    submitted.send(()).unwrap();
-                    tokio::select! {
-                        biased;
-                        result = submission_released => result.unwrap(),
-                        request = listener.accept() => panic!("Recovery contacted rclone during submission: {:?}", request.unwrap().1),
-                    }
-                    // rclone registered the group, but the reply is lost.
-                    drop(stream);
-                    Some(group)
+                if !submitted_start {
+                    return listener;
+                }
+                let (stream, path, _) = read_rpc(&listener).await;
+                assert_eq!(path, "/operations/stat");
+                respond(stream, "200 OK", json!({"item": {"IsDir": true}})).await;
+                let (start_stream, path, body) = read_rpc(&listener).await;
+                assert_eq!(path, "/job/batch");
+                assert_eq!(body["inputs"][0]["resync"], true);
+                assert_eq!(body["_async"], true);
+                let group = body["_group"].as_str().unwrap().to_owned();
+                submitted.send(()).unwrap();
+                tokio::select! {
+                    biased;
+                    result = submission_released => result.unwrap(),
+                    request = listener.accept() => panic!("Recovery contacted rclone during submission: {:?}", request.unwrap().1),
+                }
+                let stalled_start = if hang {
+                    Some(start_stream)
                 } else {
+                    drop(start_stream);
                     None
                 };
                 let (stream, path, _) = read_rpc(&listener).await;
                 assert_eq!(path, "/job/list");
+                drop(stalled_start);
                 // A failed live query cannot prove absence even though the app cache is empty.
-                respond(
-                    stream,
-                    "500 Internal Server Error",
-                    json!({"error": "unavailable"}),
-                )
-                .await;
+                let stalled_list = if hang {
+                    Some(stream)
+                } else {
+                    respond(
+                        stream,
+                        "500 Internal Server Error",
+                        json!({"error": "unavailable"}),
+                    )
+                    .await;
+                    None
+                };
+                if !restarted {
+                    let (stream, path, _) = read_rpc(&listener).await;
+                    assert_eq!(path, "/job/list");
+                    // The daemon has not registered the submitted job yet.
+                    respond(
+                        stream,
+                        "200 OK",
+                        json!({"jobids": [], "runningIds": [], "executeId": "rclone-session"}),
+                    )
+                    .await;
+                }
+                drop(stalled_list);
                 let (stream, path, _) = read_rpc(&listener).await;
                 assert_eq!(path, "/job/list");
-                let ids = if has_job { json!([7]) } else { json!([]) };
                 respond(
                     stream,
                     "200 OK",
-                    if restarted {
-                        json!({"jobids": ids, "executeId": "rclone-session"})
-                    } else {
-                        json!({"runningIds": ids, "executeId": "rclone-session"})
-                    },
+                    json!({"jobids": if has_job { json!([7]) } else { json!([]) }, "runningIds": [], "executeId": "rclone-session"}),
                 )
                 .await;
                 if has_job {
-                    let group = group.unwrap();
                     let (stream, path, body) = read_rpc(&listener).await;
                     assert_eq!(path, "/job/batch");
                     assert_eq!(body["inputs"], json!([{"_path": "job/status", "jobid": 7}]));
                     respond(stream, "200 OK", json!({"results": [
-                        {"id": 7, "group": group, "finished": false, "executeId": "rclone-session"}
+                        {"id": 7, "group": group, "finished": finished, "executeId": "rclone-session"}
                     ]})).await;
+                    if finished {
+                        return listener;
+                    }
                     let (stream, path, body) = read_rpc(&listener).await;
                     assert_eq!(path, "/job/stopgroup");
                     assert_eq!(body["group"], group);
@@ -1937,10 +1971,10 @@ mod batch_tests {
                 listener
             });
 
-            tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::time::timeout(Duration::from_secs(if hang { 25 } else { 7 }), async {
                 let recovery = recover_quick_run_preview(app.clone(), temporary.clone(), preview());
                 tokio::pin!(recovery);
-                if has_job || restarted {
+                if submitted_start {
                     let start = crate::utils::spawn(start_quick_run(
                         app.clone(), temporary.clone(), Some(resync()), Some(preview()), None
                     ));
@@ -1959,8 +1993,12 @@ mod batch_tests {
                     );
                 }
                 assert!(cache.get_jobs().await.is_empty());
-                assert!(recovery.await.is_err());
-                assert!(previews.lock().await.active.contains_key("preview-exec"));
+                if submitted_start {
+                    assert_eq!(recovery.await.unwrap_err(), crate::localized_error!("backendErrors.job.lost"));
+                    assert!(previews.lock().await.active.contains_key("preview-exec"));
+                } else {
+                    recovery.await.unwrap();
+                }
                 if restarted {
                     let restarted_app = AppHandle::default();
                     let restarted_manager = BackendManager::new();
@@ -1984,7 +2022,19 @@ mod batch_tests {
                     assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
                     return;
                 }
-                recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap();
+                if submitted_start {
+                    assert_eq!(
+                        recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap_err(),
+                        crate::localized_error!("backendErrors.job.lost"),
+                    );
+                    assert!(previews.lock().await.active.contains_key("preview-exec"));
+                    assert_eq!(
+                        start_quick_run(app.clone(), temporary.clone(), Some(resync()), Some(preview()), None)
+                            .await.unwrap_err(),
+                        crate::localized_error!("backendErrors.job.startUnconfirmed"),
+                    );
+                    recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap();
+                }
                 assert!(!previews.lock().await.active.contains_key("preview-exec"));
                 // A delayed start cannot use the record after recovery has released the lock.
                 assert_eq!(
@@ -2415,6 +2465,7 @@ mod batch_tests {
             None,
             Some(preview.clone()),
             Some(owner.connection_revision.clone()),
+            None,
         )
         .await
         .unwrap()

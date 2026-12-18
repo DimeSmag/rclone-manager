@@ -2980,6 +2980,8 @@
       "remoteLabel": "哪个云？",
       "recommended": "推荐",
       "applyFailed": "无法完成设置。请检查文件夹后重试。",
+      "saveUnconfirmed": "无法确认设置是否已保存。请先重试，再修改设置。",
+      "saveRecoveryUnavailable": "后端连接已更改，无法确认设置是否已保存。请关闭向导，检查该配置是否已存在。",
       "hello": {
         "created": "{{remote}} 已就绪！你想用它做什么？",
         "default": "你想用云存储做什么？",

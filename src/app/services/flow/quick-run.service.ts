@@ -182,7 +182,8 @@ export class QuickRunService extends TauriBaseService {
     backendName?: string,
     reportAutomationError = false,
     preview?: QuickRunPreview,
-    backendRevision?: string
+    backendRevision?: string,
+    wizardSaveId?: string
   ): Promise<QuickRunSaveResult | null> {
     this._isSaving.set(true);
     try {
@@ -196,6 +197,7 @@ export class QuickRunService extends TauriBaseService {
             ...(reportAutomationError ? { reportAutomationError } : {}),
             ...(preview ? { preview } : {}),
             ...(backendRevision !== undefined ? { backendRevision } : {}),
+            ...(wizardSaveId ? { wizardSaveId } : {}),
           });
 
       if (!saved) return null;
@@ -206,6 +208,7 @@ export class QuickRunService extends TauriBaseService {
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
+      if (wizardSaveId && this.commandRejection(err) === undefined) throw err;
       return null;
     } finally {
       this._isSaving.set(false);
@@ -276,8 +279,9 @@ export class QuickRunService extends TauriBaseService {
 
   /**
    * Start a quick run. Returns the execution result descriptor on success. The button stays
-   * busy until the job, mount and serve stores have caught up, so it never flashes "idle".
-   * For wizard previews, a missing command response is thrown so the wizard can recover the job.
+   * busy until the job, mount and serve stores have caught up. Preview callers get the job
+   * ID as soon as the start is confirmed so they can cancel it while the cache refreshes.
+   * A missing preview start response is thrown so the wizard can recover the job.
    */
   async start(
     id: string,
@@ -305,11 +309,12 @@ export class QuickRunService extends TauriBaseService {
                 errorParams: { name: qr.name },
               })
             : await this.invokeCommand<OperationExecutionResult>('start_quick_run', args);
-        await this.refreshOperationStates();
+        if (preview) this.refreshPreviewJobs();
+        else await this.refreshOperationStates();
         return result;
       } catch (err) {
         console.error('[QuickRunService] start_quick_run failed:', err);
-        if (resync) await this.refresh();
+        if (resync && !preview) await this.refresh();
         if ((preview || executeId) && this.isUnconfirmedStart(err)) throw err;
         return null;
       }
@@ -352,7 +357,8 @@ export class QuickRunService extends TauriBaseService {
         if (throwOnError) throw err;
         return exact ? false : undefined;
       } finally {
-        await this.refreshOperationStates();
+        if (target?.waitForCompletion) this.refreshPreviewJobs();
+        else await this.refreshOperationStates();
       }
     });
   }
@@ -365,12 +371,19 @@ export class QuickRunService extends TauriBaseService {
         preview,
       });
       if (automationError) this.notificationService.showError(automationError);
-      await Promise.all([this.refresh(), this.refreshOperationStates()]);
+      void this.refresh();
+      this.refreshPreviewJobs();
       return true;
     } catch (error) {
       console.error('[QuickRunService] recover_quick_run_preview failed:', error);
       return false;
     }
+  }
+
+  private refreshPreviewJobs(): void {
+    void this.jobService
+      .refreshJobs()
+      .catch(error => console.error('[QuickRunService] Could not refresh preview jobs:', error));
   }
 
   private async refreshOperationStates(): Promise<void> {

@@ -3013,6 +3013,8 @@
       "remoteLabel": "Qual nuvem?",
       "recommended": "Recomendado",
       "applyFailed": "Não foi possível configurar. Verifique as pastas e tente de novo.",
+      "saveUnconfirmed": "Não foi possível confirmar se estas configurações foram salvas. Tente novamente antes de alterá-las.",
+      "saveRecoveryUnavailable": "A conexão com o servidor mudou e não foi possível confirmar se as configurações foram salvas. Feche o assistente e verifique se a configuração já existe.",
       "hello": {
         "created": "{{remote}} está pronto! O que você quer fazer com ele?",
         "default": "O que você quer fazer com sua nuvem?",

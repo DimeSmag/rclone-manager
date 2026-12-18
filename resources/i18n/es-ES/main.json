@@ -3013,6 +3013,8 @@
       "remoteLabel": "¿Qué nube?",
       "recommended": "Recomendado",
       "applyFailed": "No se pudo configurar. Revisa las carpetas e inténtalo de nuevo.",
+      "saveUnconfirmed": "No se pudo confirmar que se hayan guardado estos ajustes. Vuelve a intentarlo antes de cambiarlos.",
+      "saveRecoveryUnavailable": "No se pudo confirmar que se hayan guardado los ajustes porque cambió la conexión con el servidor. Cierra el asistente y comprueba si la configuración ya existe.",
       "hello": {
         "created": "¡{{remote}} está listo! ¿Qué quieres hacer con él?",
         "default": "¿Qué quieres hacer con tu nube?",

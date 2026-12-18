@@ -25,8 +25,10 @@ import {
   SetupIdentity,
   WizardEnvironment,
   WizardPreviewError,
+  WizardSaveAttempt,
   WizardService,
 } from 'src/app/services/flow/wizard.service';
+import { generatePrefixedId } from 'src/app/shared/utils';
 import {
   ChildWindowRef,
   ModalService,
@@ -543,14 +545,39 @@ export class WizardState {
   readonly initialResyncMode = signal<BisyncResyncMode>('path1');
   readonly reviewBackend = signal(this.backend.activeBackend());
   private readonly reviewBackendRevision = signal(this.backend.activeConnectionRevision());
-  readonly reviewTargetChanged = computed(
-    () =>
-      this.reviewBackend() !== this.backend.activeBackend() ||
+  private readonly pendingSave = signal<{
+    input: QuickRunInput;
+    destination: WizardDestination;
+    resync: BisyncResyncOptions;
+    startOnLogin: boolean;
+    attempt: WizardSaveAttempt;
+  } | null>(null);
+  readonly saveUnconfirmed = computed(() => this.pendingSave() !== null);
+  readonly saveRecoveryUnavailable = computed(() => {
+    const resync = this.pendingSave()?.resync;
+    if (!resync) return false;
+    const revision = this.backend
+      .backends()
+      .find(backend => backend.name === resync.backendName)?.connectionRevision;
+    return !!revision && revision !== resync.backendRevision;
+  });
+  readonly reviewTargetChanged = computed(() => {
+    const backendName = this.backend.activeBackend();
+    const revision = this.backend.activeConnectionRevision();
+    const pending = this.pendingSave();
+    if (pending) {
+      return (
+        pending.resync.backendName !== backendName || pending.resync.backendRevision !== revision
+      );
+    }
+    return (
+      this.reviewBackend() !== backendName ||
       (!!this.plan()?.firstRunResync &&
         (this.reselectBisyncTarget() ||
           !this.reviewBackendRevision() ||
-          this.reviewBackendRevision() !== this.backend.activeConnectionRevision()))
-  );
+          this.reviewBackendRevision() !== revision))
+    );
+  });
   private previewAbort?: AbortController;
   private previewTask?: Promise<void>;
   private closing = false;
@@ -842,6 +869,7 @@ export class WizardState {
   }
 
   toggleSettings(): void {
+    if (this.saveUnconfirmed()) return;
     this.settingsOpen.update(open => !open);
   }
 
@@ -857,6 +885,7 @@ export class WizardState {
 
   /** Remembers the choice, and uses it for what the wizard sets up from now on. */
   async setDestinationSetting(setting: WizardDestinationSetting): Promise<void> {
+    if (this.saveUnconfirmed()) return;
     this.destinationSetting.set(setting);
     try {
       await this.service.saveDestination(setting);
@@ -904,6 +933,7 @@ export class WizardState {
         this.step.set('where');
         return;
       case 'review':
+        if (this.saveUnconfirmed()) return;
         void this.cancelPreview();
         if (!this.hasWhen()) this.initialResyncMode.set('path1');
         this.step.set(this.hasWhen() ? 'when' : 'where');
@@ -1271,7 +1301,7 @@ export class WizardState {
   }
 
   setInitialResyncMode(mode: BisyncResyncMode): void {
-    if (mode === this.initialResyncMode()) return;
+    if (this.saveUnconfirmed() || mode === this.initialResyncMode()) return;
     this.initialResyncMode.set(mode);
     void this.cancelPreview();
   }
@@ -1295,6 +1325,7 @@ export class WizardState {
     if (
       this.closing ||
       this.step() !== 'review' ||
+      this.saveUnconfirmed() ||
       this.previewBlocksStart() ||
       this.reviewTargetChanged()
     )
@@ -1379,24 +1410,37 @@ export class WizardState {
     )
       return;
     const p = this.plan();
-    const input = this.buildInput();
+    const pending = this.pendingSave();
+    const input = pending?.input ?? this.buildInput();
     if (!p || !input) return;
+    const destination = pending?.destination ?? this.destination();
+    const resync =
+      pending?.resync ?? this.initialResync(input, input.config.rclone['dry_run'] === true);
+    const startOnLogin =
+      pending?.startOnLogin ?? (this.offersStartOnLogin() && this.startOnLogin());
+    const saveAttempt: WizardSaveAttempt | undefined =
+      pending?.attempt ?? (resync ? { id: generatePrefixedId('wizard-save') } : undefined);
     this.step.set('working');
     this.applyFailed.set(false);
     this.undoState.set('idle');
     this.workingExecuteId.set(null);
     try {
       const result = await this.service.apply(input, p, {
-        destination: this.destination(),
-        resync: this.initialResync(input, input.config.rclone['dry_run'] === true),
-        startOnLogin: this.offersStartOnLogin() && this.startOnLogin(),
+        destination,
+        resync,
+        ...(saveAttempt ? { saveAttempt } : {}),
+        startOnLogin,
         onStarted: id => this.workingExecuteId.set(id),
       });
       this.result.set(result);
       this.applyFailed.set(!result);
+      if (result) this.pendingSave.set(null);
       this.step.set(result ? 'done' : 'review');
       if (result) void this.refreshSetups();
     } catch (error) {
+      if (resync && saveAttempt?.unconfirmed) {
+        this.pendingSave.set({ input, destination, resync, startOnLogin, attempt: saveAttempt });
+      }
       this.applyFailed.set(true);
       this.notifications.showError(error);
       this.step.set('review');
@@ -1408,6 +1452,7 @@ export class WizardState {
    * saved yet: the remote's profile editor for a profile, the Quick Run editor otherwise.
    */
   async openAdvanced(): Promise<void> {
+    if (this.saveUnconfirmed()) return;
     const input = this.buildInput();
     if (!input) return;
     if (this.destination() === 'profile') {

@@ -207,6 +207,9 @@ fn deserialize_resync_mode<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    /// Identifies a bisync profile created by a resumable wizard save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wizard_save_id: Option<String>,
     /// Whether to read the local Windows source from a shadow copy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_vss: bool,

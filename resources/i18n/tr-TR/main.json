@@ -3013,6 +3013,8 @@
       "remoteLabel": "Hangi bulut?",
       "recommended": "Önerilen",
       "applyFailed": "Kurulamadı. Klasörleri kontrol edip tekrar dene.",
+      "saveUnconfirmed": "Bu ayarların kaydedildiği doğrulanamadı. Değişiklik yapmadan önce yeniden dene.",
+      "saveRecoveryUnavailable": "Arka uç bağlantısı değiştiği için ayarların kaydedildiği doğrulanamadı. Sihirbazı kapat ve yapılandırmanın zaten mevcut olup olmadığını kontrol et.",
       "hello": {
         "created": "{{remote}} hazır! Onunla ne yapmak istersin?",
         "default": "Bulutunla ne yapmak istersin?",

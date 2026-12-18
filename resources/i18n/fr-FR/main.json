@@ -3013,6 +3013,8 @@
       "remoteLabel": "Quel cloud ?",
       "recommended": "Recommandé",
       "applyFailed": "La configuration a échoué. Vérifiez les dossiers et réessayez.",
+      "saveUnconfirmed": "L’enregistrement de ces réglages n’a pas pu être confirmé. Réessayez avant de les modifier.",
+      "saveRecoveryUnavailable": "La connexion au serveur a changé et l’enregistrement n’a pas pu être confirmé. Fermez l’assistant et vérifiez si la configuration existe déjà.",
       "hello": {
         "created": "{{remote}} est prêt ! Que voulez-vous en faire ?",
         "default": "Que voulez-vous faire de votre cloud ?",

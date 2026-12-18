@@ -60,11 +60,26 @@ pub async fn create_quick_run(
     report_automation_error: Option<bool>,
     preview: Option<QuickRunPreview>,
     backend_revision: Option<String>,
+    wizard_save_id: Option<String>,
 ) -> Result<QuickRunSaveResult, String> {
     info!("Creating quick run: {}", quick_run.name);
-    let backend_manager = app.state::<BackendManager>();
     let mut record = new_record(quick_run);
+    let wizard_save = wizard_save_id.is_some();
+    if let Some(id) = wizard_save_id {
+        if preview.is_some()
+            || record.operation_type != OperationType::Bisync
+            || !id.starts_with("wizard-save-")
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(invalid_option("wizardSaveId"));
+        }
+        record.id = id;
+    }
     if let Some(preview) = preview {
+        let backend_manager = app.state::<BackendManager>();
         let backend = backend_manager
             .get_active_for_revision(Some(&preview.backend_name), backend_revision.as_deref())
             .await?;
@@ -81,6 +96,7 @@ pub async fn create_quick_run(
             ActiveQuickRunPreview {
                 record: record.clone(),
                 backend,
+                start_submitted: false,
             },
         );
         return Ok(QuickRunSaveResult {
@@ -89,23 +105,46 @@ pub async fn create_quick_run(
         });
     }
 
-    let _selection = backend_manager.switch_lock.lock().await;
-    backend_manager
-        .get_active_for_revision(backend_name.as_deref(), backend_revision.as_deref())
-        .await?;
-    let manager = app.state::<AppSettingsManager>();
-    save_quick_run(&manager, &record)?;
-    let automation = quick_run_changed(&app, &record.id).await;
-    let automation_error = if report_automation_error == Some(true) {
-        automation.err()
-    } else {
-        automation?;
-        None
+    let save = async move {
+        let backend_manager = app.state::<BackendManager>();
+        let _selection = backend_manager.switch_lock.lock().await;
+        backend_manager
+            .get_active_for_revision(backend_name.as_deref(), backend_revision.as_deref())
+            .await?;
+        let manager = app.state::<AppSettingsManager>();
+        if wizard_save && let Some(saved) = get_quick_run(&manager, &record.id)? {
+            if saved.operation_type != record.operation_type
+                || saved.remote_name != record.remote_name
+            {
+                return Err(crate::localized_error!(
+                    "backendErrors.automation.configChanged"
+                ));
+            }
+            return Ok(QuickRunSaveResult {
+                quick_run: saved,
+                automation_error: None,
+            });
+        }
+        save_quick_run(&manager, &record)?;
+        let automation = quick_run_changed(&app, &record.id).await;
+        let automation_error = if report_automation_error == Some(true) {
+            automation.err()
+        } else {
+            automation?;
+            None
+        };
+        Ok(QuickRunSaveResult {
+            quick_run: record,
+            automation_error,
+        })
     };
-    Ok(QuickRunSaveResult {
-        quick_run: record,
-        automation_error,
-    })
+    if wizard_save {
+        crate::utils::spawn(save).await.map_err(
+            |error| crate::localized_error!("backendErrors.settings.taskFailed", "error" => error),
+        )?
+    } else {
+        save.await
+    }
 }
 
 /// A new record always gets a fresh id: an id sent with a create must not overwrite an
@@ -214,25 +253,38 @@ pub async fn start_quick_run(
         return crate::utils::spawn(async move {
             let manager = app.state::<BackendManager>();
             let previews = manager.preview_runs_for(&preview.backend_name);
-            let previews = previews.lock().await;
-            let active =
-                require_preview(&previews.active, &quick_run_id, &preview.execute_id)?.clone();
+            let mut previews = previews.lock().await;
+            let active = previews
+                .active
+                .get_mut(&preview.execute_id)
+                .filter(|run| run.record.id == quick_run_id)
+                .ok_or_else(|| {
+                    crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => quick_run_id)
+                })?;
+            if active.start_submitted {
+                return Err(crate::localized_error!("backendErrors.job.startUnconfirmed"));
+            }
             manager
                 .get_active_for_revision(
                     Some(&preview.backend_name),
                     Some(&active.backend.connection_revision),
                 )
                 .await?;
-            start_quick_run_snapshot(
+            active.start_submitted = true;
+            let result = start_quick_run_snapshot(
                 app,
-                active.backend,
-                active.record,
+                active.backend.clone(),
+                active.record.clone(),
                 None,
                 Some(preview.execute_id),
                 resync,
                 true,
             )
-            .await
+            .await;
+            if let Err(error) = &result {
+                active.start_submitted = error == &crate::localized_error!("backendErrors.job.startUnconfirmed");
+            }
+            result
         })
         .await
         .map_err(|_| crate::localized_error!("backendErrors.job.startUnconfirmed"))?;
@@ -588,12 +640,9 @@ pub async fn recover_quick_run_preview(
             Err(lost())
         };
     }
-    let current = manager.get(&preview.backend_name).await;
-    let (backend, require_match) = if previews.active.contains_key(&preview.execute_id) {
-        let owner = &require_preview(&previews.active, &quick_run_id, &preview.execute_id)?.backend;
-        let changed =
-            current.is_none_or(|current| current.connection_revision != owner.connection_revision);
-        (owner.clone(), changed)
+    let backend = if previews.active.contains_key(&preview.execute_id) {
+        let active = require_preview(&previews.active, &quick_run_id, &preview.execute_id)?;
+        active.start_submitted.then(|| active.backend.clone())
     } else {
         if !quick_run_id.starts_with(PREVIEW_ID_PREFIX)
             || previews
@@ -604,22 +653,18 @@ pub async fn recover_quick_run_preview(
         {
             return Err(lost());
         }
-        (current.ok_or_else(lost)?, true)
+        Some(manager.get(&preview.backend_name).await.ok_or_else(lost)?)
     };
-    let transport = RoutingTransport::for_backend(app, backend);
-    let ids = if require_match {
-        "jobids"
-    } else {
-        "runningIds"
-    };
-    let matched = stop_matching_rclone_jobs(transport.as_ref(), ids, |job| {
-        job.execute_id.as_deref() == Some(preview.execute_id.as_str())
-            && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
-    })
-    .await?;
-    // After a reconfiguration or restart, an empty list cannot identify the original daemon.
-    if require_match && !matched {
-        return Err(lost());
+    if let Some(backend) = backend {
+        let transport = RoutingTransport::for_backend(app, backend);
+        let matched = stop_matching_rclone_jobs(transport.as_ref(), |job| {
+            job.execute_id.as_deref() == Some(preview.execute_id.as_str())
+                && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
+        })
+        .await?;
+        if !matched {
+            return Err(lost());
+        }
     }
     previews.active.remove(&preview.execute_id);
     previews.recovered.insert(preview.execute_id, quick_run_id);
@@ -1149,6 +1194,7 @@ mod tests {
             Some(true),
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1165,10 +1211,17 @@ mod tests {
             config: json!({"rclone": {"srcFs": "/folder", "dstFs": "drive:folder"}}),
             ..input.clone()
         };
-        let copy_error =
-            create_quick_run(app.clone(), copy, Some("Local".into()), None, None, None)
-                .await
-                .unwrap_err();
+        let copy_error = create_quick_run(
+            app.clone(),
+            copy,
+            Some("Local".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         let copies = get_all_quick_runs(&manager).unwrap();
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].operation_type, OperationType::Copy);
@@ -1181,6 +1234,7 @@ mod tests {
             Some(true),
             None,
             None,
+            Some("wizard-save-attempt".into()),
         )
         .await
         .unwrap();
@@ -1188,6 +1242,21 @@ mod tests {
         assert_eq!(response["automationError"], copy_error);
         assert_eq!(response["id"], created.quick_run.id);
         let record = created.quick_run;
+        let recovered = create_quick_run(
+            app.clone(),
+            QuickRunInput {
+                name: "Daily 2".into(),
+                ..input.clone()
+            },
+            Some("Local".into()),
+            Some(true),
+            None,
+            None,
+            Some(record.id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.quick_run, record);
         assert_eq!(sub.get::<QuickRun>(&record.id).unwrap(), record);
         let legacy = QuickRun {
             config: input.config.clone(),

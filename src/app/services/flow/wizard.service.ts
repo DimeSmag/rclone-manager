@@ -139,6 +139,12 @@ export interface WizardApplyResult {
   readonly firstRunDone?: boolean;
 }
 
+export interface WizardSaveAttempt {
+  readonly id: string;
+  unconfirmed?: boolean;
+  profile?: WizardProfileSave;
+}
+
 const ORIGIN = 'quickrun';
 
 const JOB_OBSERVATION_TIMEOUT_MS = 30_000;
@@ -516,6 +522,7 @@ export class WizardService extends TauriBaseService {
       startOnLogin?: boolean;
       onStarted?: (executeId: string) => void;
       resync?: BisyncResyncOptions;
+      saveAttempt?: WizardSaveAttempt;
     } = {}
   ): Promise<WizardApplyResult | null> {
     const { firstRunResync } = wizardPlan;
@@ -524,23 +531,27 @@ export class WizardService extends TauriBaseService {
     if (firstRunResync && (!resync || resync.backendName !== backendName)) {
       throw new Error(BISYNC_TARGET_CHANGED);
     }
-    await this.pathInspection
-      .createRequiredDirectoriesForOperation(
-        input.operationType,
-        input.config.rclone,
-        backendName,
-        ...(resync ? [resync.backendRevision] : [])
-      )
-      .catch(error => {
-        if (resync && (error instanceof Error ? error.message : error) === BISYNC_TARGET_CHANGED)
-          throw error;
-        console.warn('[Wizard] Could not prepare the folders:', error);
-      });
+    const attempt = resync
+      ? (options.saveAttempt ?? { id: generatePrefixedId('wizard-save') })
+      : undefined;
+    if (!attempt?.unconfirmed)
+      await this.pathInspection
+        .createRequiredDirectoriesForOperation(
+          input.operationType,
+          input.config.rclone,
+          backendName,
+          ...(resync ? [resync.backendRevision] : [])
+        )
+        .catch(error => {
+          if (resync && (error instanceof Error ? error.message : error) === BISYNC_TARGET_CHANGED)
+            throw error;
+          console.warn('[Wizard] Could not prepare the folders:', error);
+        });
 
     const result =
       options.destination === 'profile'
-        ? await this.startProfile(input, backendName, options.onStarted, resync)
-        : await this.startQuickRun(input, backendName, options.onStarted, resync);
+        ? await this.startProfile(input, backendName, options.onStarted, resync, attempt)
+        : await this.startQuickRun(input, backendName, options.onStarted, resync, attempt);
     if (!result) return null;
 
     if (options.startOnLogin) {
@@ -568,14 +579,21 @@ export class WizardService extends TauriBaseService {
     input: QuickRunInput,
     backendName: string,
     onStarted?: (executeId: string) => void,
-    resync?: BisyncResyncOptions
+    resync?: BisyncResyncOptions,
+    attempt?: WizardSaveAttempt
   ): Promise<WizardApplyResult | null> {
-    const saved = resync
-      ? await this.quickRuns.save(input, backendName, true, undefined, resync.backendRevision)
-      : await this.quickRuns.save(input, backendName);
+    const saved =
+      resync && attempt
+        ? await this.quickRuns
+            .save(input, backendName, true, undefined, resync.backendRevision, attempt.id)
+            .catch(error => {
+              attempt.unconfirmed = true;
+              throw error;
+            })
+        : await this.quickRuns.save(input, backendName);
     if (!saved) return null;
     const { automationError, ...quickRun } = saved;
-    if (automationError) {
+    if (automationError || attempt?.unconfirmed) {
       return resync
         ? { destination: 'quick_run', backendName, name: quickRun.name, quickRun, execution: null }
         : null;
@@ -612,22 +630,34 @@ export class WizardService extends TauriBaseService {
     input: QuickRunInput,
     backendName: string,
     onStarted?: (executeId: string) => void,
-    resync?: BisyncResyncOptions
+    resync?: BisyncResyncOptions,
+    attempt?: WizardSaveAttempt
   ): Promise<WizardApplyResult | null> {
     const { remoteName, operationType } = input;
-    const profile = buildPlanProfile(input, await this.remoteSettings(remoteName, backendName));
+    const profile =
+      attempt?.profile ??
+      buildPlanProfile(input, await this.remoteSettings(remoteName, backendName));
     if (!profile) return null;
-    const automationError = resync
-      ? await this.appSettings.saveRemoteSettings(
-          remoteName,
-          profile.settings,
-          backendName,
-          true,
-          resync.backendRevision
-        )
-      : await this.appSettings.saveRemoteSettings(remoteName, profile.settings, backendName);
-    if (automationError) {
-      if (!resync) throw new Error(automationError);
+    if (attempt) attempt.profile = profile;
+    const automationError =
+      resync && attempt
+        ? await this.appSettings
+            .saveRemoteSettings(
+              remoteName,
+              profile.settings,
+              backendName,
+              true,
+              resync.backendRevision,
+              { name: profile.name, saveId: attempt.id }
+            )
+            .catch(error => {
+              if (this.commandRejection(error) === undefined) attempt.unconfirmed = true;
+              if (!attempt.unconfirmed) attempt.profile = undefined;
+              throw error;
+            })
+        : await this.appSettings.saveRemoteSettings(remoteName, profile.settings, backendName);
+    if (automationError && !resync) throw new Error(automationError);
+    if (automationError || attempt?.unconfirmed) {
       return { destination: 'profile', backendName, name: profile.name, execution: null };
     }
 

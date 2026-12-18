@@ -2980,6 +2980,8 @@
       "remoteLabel": "哪個雲端？",
       "recommended": "推薦",
       "applyFailed": "無法完成設定。請檢查資料夾後再試一次。",
+      "saveUnconfirmed": "無法確認設定是否已儲存。請先重試，再修改設定。",
+      "saveRecoveryUnavailable": "後端連線已變更，無法確認設定是否已儲存。請關閉精靈，檢查該設定是否已存在。",
       "hello": {
         "created": "{{remote}} 已就緒！你想用它做什麼？",
         "default": "你想用雲端做什麼？",

@@ -69,7 +69,7 @@ describe('QuickRunService', () => {
         },
         {
           provide: JobManagementService,
-          useValue: { jobs: signal([]), refreshJobs: vi.fn() },
+          useValue: { jobs: signal([]), refreshJobs: vi.fn().mockResolvedValue([]) },
         },
         {
           provide: MountManagementService,
@@ -352,10 +352,12 @@ describe('QuickRunService', () => {
       expect(service.actionInProgress()['qr-1']).toBeUndefined();
     });
 
-    it('passes a one-time resync to start and stops the exact preview job', async () => {
+    it('can stop the exact preview job while the jobs cache refresh is stalled', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
       invokeSpy.mockResolvedValue({ jobId: 42, executeId: 'exec-1' });
+      const refreshJobs = vi.mocked(TestBed.inject(JobManagementService).refreshJobs);
+      refreshJobs.mockReturnValue(new Promise(() => undefined));
       const resync = {
         backendName: 'Local',
         backendRevision: 'revision',
@@ -382,6 +384,7 @@ describe('QuickRunService', () => {
         executeId: 'exec-1',
         waitForCompletion: true,
       });
+      expect(refreshJobs).toHaveBeenCalledTimes(2);
     });
 
     it('distinguishes rejection from a lost response at either hop and confirms recovery', async () => {
@@ -427,7 +430,24 @@ describe('QuickRunService', () => {
         quickRunId: 'qr-1',
         preview,
       });
-      expect(service.quickRuns()).toEqual([]);
+      await vi.waitFor(() => expect(service.quickRuns()).toEqual([]));
+    });
+
+    it('confirms preview recovery while the Quick Run list refresh is stalled', async () => {
+      await service.refresh();
+      invokeSpy
+        .mockClear()
+        .mockImplementation((command: string) =>
+          command === 'list_quick_runs' ? new Promise(() => undefined) : Promise.resolve(null)
+        );
+      const preview = { backendName: 'Local', executeId: 'preview-exec' };
+
+      await expect(service.recoverPreview('preview-run', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('recover_quick_run_preview', {
+        quickRunId: 'preview-run',
+        preview,
+      });
+      expect(invokeSpy).toHaveBeenCalledWith('list_quick_runs');
     });
 
     it('refreshes the stored Quick Runs when a confirmed resync is rejected', async () => {

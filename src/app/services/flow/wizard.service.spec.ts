@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { computed, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateService } from '@ngx-translate/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { JOB_STATUS, JobInfo, QuickRun, QuickRunInput } from '@app/types';
@@ -118,6 +119,7 @@ describe('WizardService', () => {
       fn.mockReset();
     }
     startProfileBatch.mockResolvedValue(7);
+    saveRemoteSettings.mockResolvedValue(null);
     recoverPreview.mockReset().mockResolvedValue(true);
     invoke.mockReset();
     getRemoteSettings.mockReset().mockResolvedValue({});
@@ -753,7 +755,8 @@ describe('WizardService', () => {
           'Local',
           true,
           undefined,
-          resync.backendRevision
+          resync.backendRevision,
+          expect.stringMatching(/^wizard-save-/)
         );
         expect(start).toHaveBeenCalledExactlyOnceWith(
           'qr-1',
@@ -762,6 +765,56 @@ describe('WizardService', () => {
           expect.any(String)
         );
         expect(result).toMatchObject({ quickRun, firstRunDone: status === JOB_STATUS.Completed });
+      }
+    );
+
+    it.each(['profile', 'quick_run'] as const)(
+      'recovers a committed %s after the save response is lost',
+      async destination => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        const saveAttempt = { id: 'wizard-save-attempt' };
+        const options = { destination, resync, saveAttempt };
+        const scheduled = {
+          ...bisync,
+          config: {
+            ...bisync.config,
+            app: { watchEnabled: true, cronEnabled: true, cronExpression: '0 * * * *' },
+          },
+        };
+        const lostResponse = new Error('Lost save response', {
+          cause: new HttpErrorResponse({ status: 504 }),
+        });
+        const records = new Map<string, QuickRun>();
+        const profiles: Record<string, unknown> = {};
+        save.mockImplementation(async (input, _backend, _report, _preview, _revision, id) => {
+          const existing = records.get(id);
+          if (existing) return existing;
+          records.set(id, { ...input, id });
+          throw lostResponse;
+        });
+        getRemoteSettings.mockImplementation(async () => ({ drive: { bisyncConfigs: profiles } }));
+        saveRemoteSettings.mockImplementation(
+          async (_remote, settings, _backend, _report, _revision, create) => {
+            if (profiles[create.name]) return null;
+            profiles[create.name] = settings.bisyncConfigs[create.name];
+            throw lostResponse;
+          }
+        );
+
+        await expect(service.apply(scheduled, plan, options)).rejects.toBe(lostResponse);
+        expect(start).not.toHaveBeenCalled();
+        expect(startProfileBatch).not.toHaveBeenCalled();
+
+        const result = await service.apply(scheduled, plan, options);
+        expect(result).toMatchObject({ destination, name: bisync.name, firstRunDone: false });
+        expect(
+          destination === 'profile'
+            ? Object.values(profiles)
+            : [...records.values()].map(qr => qr.config)
+        ).toEqual([scheduled.config]);
+        expect(start).not.toHaveBeenCalled();
+        expect(startProfileBatch).not.toHaveBeenCalled();
       }
     );
 
@@ -784,7 +837,8 @@ describe('WizardService', () => {
         'Local',
         true,
         undefined,
-        resync.backendRevision
+        resync.backendRevision,
+        expect.stringMatching(/^wizard-save-/)
       );
       expect(start).not.toHaveBeenCalled();
     });
@@ -1180,7 +1234,8 @@ describe('WizardService', () => {
           },
           'Local',
           true,
-          resync.backendRevision
+          resync.backendRevision,
+          { name: 'Drive backup', saveId: expect.stringMatching(/^wizard-save-/) }
         );
         expect(startProfileBatch).toHaveBeenCalledExactlyOnceWith('Bisync', {
           remoteName: 'drive',
@@ -1207,7 +1262,8 @@ describe('WizardService', () => {
             { bisyncConfigs: { 'Drive backup': bisync.config } },
             'Local',
             true,
-            resync.backendRevision
+            resync.backendRevision,
+            { name: 'Drive backup', saveId: expect.stringMatching(/^wizard-save-/) }
           );
           activeBackend.set('NAS');
           getRemoteSettings.mockResolvedValue({

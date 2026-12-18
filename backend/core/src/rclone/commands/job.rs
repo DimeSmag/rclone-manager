@@ -36,6 +36,7 @@ const JOB_FIRST_POLLS_MS: [u64; 4] = [50, 100, 200, 350];
 /// faster than this either. Each poll also fetches the transfer history, so this spares the CPU.
 const JOB_HIDDEN_POLL_INTERVAL_MS: u64 = 2000;
 const MAX_CONSECUTIVE_ERRORS: u8 = 3;
+const JOB_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The start of the stats group of every job this app lists, see [`JobMetadata::from_group`].
 const GROUP_PREFIX: &str = "rcm";
 const QUERY_GROUP_PREFIX: &str = "rcm-query";
@@ -124,6 +125,12 @@ pub struct JobMetadata {
 }
 
 impl JobMetadata {
+    pub(super) fn requires_start_confirmation(&self) -> bool {
+        self.resync.is_some()
+            || (self.dry_run
+                && matches!(self.starter, Some(Starter::QuickRun { workflow: None, .. })))
+    }
+
     #[must_use]
     pub fn new(
         remote_name: impl Into<String>,
@@ -570,14 +577,9 @@ async fn send_job_request(
         }
     }
 
+    let confirm_start = metadata.requires_start_confirmation();
     let unconfirmed_start = |error: String| {
-        if metadata.resync.is_some()
-            || (metadata.dry_run
-                && matches!(
-                    metadata.starter,
-                    Some(Starter::QuickRun { workflow: None, .. })
-                ))
-        {
+        if confirm_start {
             warn!(
                 "Could not confirm submission of '{}': {error}",
                 metadata.group_name()
@@ -587,16 +589,20 @@ async fn send_job_request(
             error
         }
     };
-    let response_json = transport
-        .rpc(endpoint, Some(&payload))
-        .await
-        .map_err(|error| {
-            let message = crate::localized_error!("backendErrors.request.failed", "error" => error);
-            match error {
-                BackendError::Rpc { status, .. } if !matches!(status, 502..=504) => message,
-                _ => unconfirmed_start(message),
-            }
-        })?;
+    let response_json = if confirm_start {
+        transport
+            .rpc_with_timeout(endpoint, Some(&payload), JOB_CONTROL_TIMEOUT)
+            .await
+    } else {
+        transport.rpc(endpoint, Some(&payload)).await
+    }
+    .map_err(|error| {
+        let message = crate::localized_error!("backendErrors.request.failed", "error" => error);
+        match error {
+            BackendError::Rpc { status, .. } if !matches!(status, 502..=504) => message,
+            _ => unconfirmed_start(message),
+        }
+    })?;
 
     let jobid = parse_job_response(&response_json).map_err(unconfirmed_start)?;
 
@@ -1316,7 +1322,7 @@ pub(crate) async fn stop_job_on_backend(
         .rpc_with_timeout(
             job::STOP,
             Some(&json!({ "jobid": jobid })),
-            Duration::from_secs(10),
+            JOB_CONTROL_TIMEOUT,
         )
         .await;
 
@@ -1365,7 +1371,7 @@ pub(crate) async fn stop_rclone_job_group(
         .rpc_with_timeout(
             job::STOPGROUP,
             Some(&json!({ "group": group })),
-            Duration::from_secs(10),
+            JOB_CONTROL_TIMEOUT,
         )
         .await
     {
@@ -1414,7 +1420,7 @@ pub async fn stop_resync_execution(
             )
         });
     let transport = RoutingTransport::for_backend(app, backend);
-    let found = stop_matching_rclone_jobs(transport.as_ref(), "jobids", |job| {
+    let found = stop_matching_rclone_jobs(transport.as_ref(), |job| {
         matches(
             &job.job_type,
             &job.remote_name,
@@ -1428,14 +1434,16 @@ pub async fn stop_resync_execution(
 
 pub(crate) async fn stop_matching_rclone_jobs(
     transport: &dyn RcloneTransport,
-    ids_key: &str,
     matches: impl Fn(&JobMetadata) -> bool,
 ) -> Result<bool, String> {
     let lost = || crate::localized_error!("backendErrors.job.lost");
 
-    let list = transport.rpc(job::LIST, None).await.map_err(|_| lost())?;
+    let list = transport
+        .rpc_with_timeout(job::LIST, None, JOB_CONTROL_TIMEOUT)
+        .await
+        .map_err(|_| lost())?;
     let engine_id = list["executeId"].as_str().ok_or_else(lost)?;
-    let ids: Vec<u64> = serde_json::from_value(list[ids_key].clone()).map_err(|_| lost())?;
+    let ids: Vec<u64> = serde_json::from_value(list["jobids"].clone()).map_err(|_| lost())?;
     let mut matched = false;
     if !ids.is_empty() {
         let inputs: Vec<_> = ids
@@ -1443,7 +1451,11 @@ pub(crate) async fn stop_matching_rclone_jobs(
             .map(|id| json!({"_path": job::STATUS, "jobid": id}))
             .collect();
         let response = transport
-            .rpc(job::BATCH, Some(&json!({"inputs": inputs})))
+            .rpc_with_timeout(
+                job::BATCH,
+                Some(&json!({"inputs": inputs})),
+                JOB_CONTROL_TIMEOUT,
+            )
             .await
             .map_err(|_| lost())?;
         let results = response["results"]

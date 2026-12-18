@@ -3013,6 +3013,8 @@
       "remoteLabel": "Which cloud?",
       "recommended": "Recommended",
       "applyFailed": "It could not be set up. Check the folders and try again.",
+      "saveUnconfirmed": "Saving these settings could not be confirmed. Retry before making changes.",
+      "saveRecoveryUnavailable": "The backend connection changed, so the save could not be confirmed. Close the wizard and check whether the setup already exists.",
       "hello": {
         "created": "{{remote}} is ready! What would you like to do with it?",
         "default": "What would you like to do with your cloud?",

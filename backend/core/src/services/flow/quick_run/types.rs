@@ -161,6 +161,7 @@ pub struct QuickRunPreview {
 pub(crate) struct ActiveQuickRunPreview {
     pub(crate) record: QuickRun,
     pub(crate) backend: crate::rclone::backend::types::Backend,
+    pub(crate) start_submitted: bool,
 }
 
 /// Temporary runs and recovery confirmations for one backend, keyed by execution ID.

@@ -54,6 +54,11 @@ describe('WizardState', () => {
   const showError = vi.fn();
   const activeBackend = signal('Local');
   const activeConnectionRevision = signal('revision');
+  const backendConnections = [
+    { name: 'Local', connectionRevision: 'revision' },
+    { name: 'NAS', connectionRevision: 'nas-revision' },
+  ];
+  const backends = signal(backendConnections);
   const mountPluginMissing = signal(false);
   const mountPluginCheckSkipped = signal(false);
   const wizard = {
@@ -109,7 +114,10 @@ describe('WizardState', () => {
           provide: WizardService,
           useValue: { ...wizard, mountPluginMissing, mountPluginCheckSkipped },
         },
-        { provide: BackendService, useValue: { activeBackend, activeConnectionRevision } },
+        {
+          provide: BackendService,
+          useValue: { activeBackend, activeConnectionRevision, backends },
+        },
         { provide: RemoteFacadeService, useValue: { openRemoteInFiles } },
         {
           provide: NavigationDispatcherService,
@@ -194,6 +202,7 @@ describe('WizardState', () => {
     showError.mockReset();
     activeBackend.set('Local');
     activeConnectionRevision.set('revision');
+    backends.set(backendConnections);
     openRemoteInFiles.mockReset();
     openQuickRunEditor.mockReset();
     openRemoteConfig.mockReset();
@@ -1428,6 +1437,52 @@ describe('WizardState', () => {
     }
   );
 
+  it('closes after preview start and recovery time out while keeping Apply blocked', async () => {
+    const component = await create();
+    component.chooseGoal('download');
+    await settle();
+    toReview(component);
+    const quickRuns = {
+      save: vi.fn().mockResolvedValue({ id: 'temporary' }),
+      start: vi
+        .fn()
+        .mockImplementation(
+          () =>
+            new Promise((_, reject) => setTimeout(() => reject(new Error('start timeout')), 10_000))
+        ),
+      remove: vi.fn(),
+      recoverPreview: vi
+        .fn()
+        .mockImplementation(
+          () => new Promise<boolean>(resolve => setTimeout(() => resolve(false), 10_000))
+        ),
+    };
+    wizard.preview.mockImplementation(
+      WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+    );
+    vi.useFakeTimers();
+    try {
+      const running = component.runPreview();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(quickRuns.start).toHaveBeenCalledOnce();
+      const closing = component.close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(quickRuns.recoverPreview).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      await component.apply();
+      expect(wizard.apply).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await Promise.all([running, closing]);
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+      expect(component.preview()).toMatchObject({ state: 'failed' });
+      expect(component.previewBlocksStart()).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['previewCancelFailed', 'previewCleanupFailed'] as const)(
     'allows recovery after %s and waits for it before starting again',
     async key => {
@@ -1596,6 +1651,122 @@ describe('WizardState', () => {
       })
     );
   });
+
+  it.each(['profile', 'quick_run'] as const)(
+    'locks the schedule on Review while the %s save is unconfirmed',
+    async destination => {
+      const component = await create(null, true);
+      component.destination.set(destination);
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      toReview(component);
+      expect(component.scheduleWatch()).toBe(true);
+      expect(component.scheduleCronOn()).toBe(true);
+      wizard.apply
+        .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+          saveAttempt.unconfirmed = true;
+          throw new Error('Lost save response');
+        })
+        .mockResolvedValueOnce({
+          destination,
+          name: 'Drive',
+          firstRunDone: false,
+          execution: null,
+        });
+
+      await component.apply();
+      expect(component.saveUnconfirmed()).toBe(true);
+      expect(component.step()).toBe('review');
+      component.back();
+      expect(component.step()).toBe('review');
+      component.toggleSettings();
+      expect(component.settingsOpen()).toBe(false);
+      await component.setDestinationSetting(destination === 'profile' ? 'quick_run' : 'profile');
+      expect(component.destination()).toBe(destination);
+      await component.openAdvanced();
+      expect(openQuickRunEditor).not.toHaveBeenCalled();
+      expect(openRemoteConfig).not.toHaveBeenCalled();
+
+      const fixture = TestBed.createComponent(WizardReviewStepComponent);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('modals.wizard.saveUnconfirmed');
+      expect(fixture.nativeElement.querySelector('app-bisync-resync-mode')).toBeNull();
+
+      const [input, , { saveAttempt }] = wizard.apply.mock.calls[0];
+      expect(saveAttempt.id).toMatch(/^wizard-save-/);
+      await component.apply();
+      expect(wizard.apply.mock.calls[1][0]).toBe(input);
+      expect(wizard.apply.mock.calls[1][2]).toMatchObject({ destination, saveAttempt });
+      expect(component.saveUnconfirmed()).toBe(false);
+      expect(component.doneKey()).toBe('twoWayFailed');
+    }
+  );
+
+  it.each(['profile', 'quick_run'] as const)(
+    'can finish recovery after the original connection changes during an unconfirmed %s save',
+    async destination => {
+      configure(null, true);
+      TestBed.configureTestingModule({ imports: [WizardModalComponent] });
+      const dialog = TestBed.inject(MatDialog);
+      const ref = dialog.open(WizardModalComponent, {
+        disableClose: true,
+        enterAnimationDuration: 0,
+        exitAnimationDuration: 0,
+      });
+      const view = ref.componentRef;
+      if (!view) throw new Error('Wizard dialog was not created');
+      const state = view.injector.get(WizardState);
+      const modal = view.location.nativeElement as HTMLElement;
+      TestBed.tick();
+      await settle();
+      state.destination.set(destination);
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      wizard.apply.mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = true;
+        throw new Error('Lost save response');
+      });
+      await state.apply();
+      expect(wizard.apply.mock.calls[0][2].destination).toBe(destination);
+
+      activeBackend.set('NAS');
+      activeConnectionRevision.set('nas-revision');
+      TestBed.tick();
+      expect(state.saveUnconfirmed()).toBe(true);
+      expect(state.saveRecoveryUnavailable()).toBe(false);
+      expect(modal.querySelector<HTMLButtonElement>('footer button:last-child')?.disabled).toBe(
+        true
+      );
+
+      backends.update(list =>
+        list.map(backend =>
+          backend.name === 'Local' ? { ...backend, connectionRevision: 'changed' } : backend
+        )
+      );
+      TestBed.tick();
+      expect(state.saveRecoveryUnavailable()).toBe(true);
+      expect(modal.textContent).toContain('modals.wizard.saveRecoveryUnavailable');
+      expect(modal.textContent).not.toContain('backendErrors.operations.bisyncTargetChanged');
+
+      activeBackend.set('Local');
+      activeConnectionRevision.set('changed');
+      TestBed.tick();
+      await state.apply();
+      expect(wizard.apply).toHaveBeenCalledOnce();
+      expect(state.workingExecuteId()).toBeNull();
+      expect(state.result()).toBeNull();
+
+      const footer = modal.querySelectorAll<HTMLButtonElement>('footer button');
+      expect(footer).toHaveLength(1);
+      expect(footer[0].textContent).toContain('common.close');
+      footer[0].click();
+      await vi.waitFor(() => expect(dialog.openDialogs).not.toContain(ref));
+      expect(wizard.apply).toHaveBeenCalledOnce();
+    }
+  );
 
   it('sets the mount up, turns on start with the system and lands on done', async () => {
     const component = await create();

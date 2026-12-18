@@ -24,14 +24,19 @@ export class TauriBaseService {
     return this.apiClient.invoke<T>(command, args);
   }
 
-  protected isUnconfirmedStart(error: unknown): boolean {
+  protected commandRejection(error: unknown): string | undefined {
     const response = error instanceof Error ? error.cause : undefined;
     const rejection = this.isTauri
       ? error
       : response instanceof HttpErrorResponse && response.error?.success === false
         ? response.error.error
         : undefined;
-    return typeof rejection !== 'string' || rejection === 'backendErrors.job.startUnconfirmed';
+    return typeof rejection === 'string' ? rejection : undefined;
+  }
+
+  protected isUnconfirmedStart(error: unknown): boolean {
+    const rejection = this.commandRejection(error);
+    return rejection === undefined || rejection === 'backendErrors.job.startUnconfirmed';
   }
 
   protected async invokeWithNotification<T>(
