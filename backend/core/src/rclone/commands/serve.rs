@@ -278,8 +278,12 @@ pub async fn stop_serve(
     app: AppHandle,
     server_id: String,
     remote_name: String,
+    backend_name: Option<String>,
 ) -> Result<String, String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     stop_serve_on_backend(app, backend, server_id, remote_name).await
 }
 

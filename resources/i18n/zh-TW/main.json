@@ -4245,6 +4245,7 @@
       "profileNotRunning": "在 {{remote}} 上找不到設定檔案 '{{profile}}' 正在執行的 {{jobType}} 任務",
       "stopped": "工作已停止",
       "failed": "工作失敗",
+      "startUnconfirmed": "無法確認 rclone 是否已啟動工作。",
       "lost": "Rclone 已不再識別此工作。工作在完成後已過期，或引擎已重新啟動，因此無法取得其結果。",
       "notRetryable": "無法重試此任務：只有在應用程式開啟後啟動、且失敗或已停止的任務才能重試。"
     },

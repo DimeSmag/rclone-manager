@@ -4316,6 +4316,7 @@
       "profileNotRunning": "{{remote}} üzerinde '{{profile}}' profili için etkin bir {{jobType}} işi bulunamadı",
       "stopped": "İş durduruldu",
       "failed": "İş başarısız oldu",
+      "startUnconfirmed": "İşin rclone tarafından başlatılıp başlatılmadığı doğrulanamadı.",
       "lost": "Rclone bu işi artık tanımıyor. İş bittikten sonra süresi doldu veya motor yeniden başlatıldı; bu yüzden sonucu alınamıyor.",
       "notRetryable": "Bu iş yeniden çalıştırılamaz: yalnızca uygulama açıldıktan sonra başlatılmış, başarısız olan ya da durdurulan bir iş yeniden çalıştırılabilir."
     },

@@ -418,8 +418,8 @@ impl JobCache {
         .await
     }
 
-    pub async fn stop_job(&self, jobid: u64) -> Result<(), String> {
-        self.update_job_for_execution(jobid, None, |j| {
+    pub async fn stop_job(&self, jobid: u64, execute_id: Option<&str>) -> Result<(), String> {
+        self.update_job_for_execution(jobid, execute_id, |j| {
             if !j.status.is_finished() {
                 j.status = JobStatus::Stopped;
                 j.end_time = Some(chrono::Utc::now());
@@ -947,8 +947,8 @@ mod tests {
             .complete_job_for_execution(1, None, true, None, Some(json!({"bytes": 3})), None)
             .await
             .unwrap();
-        cache.stop_job(2).await.unwrap();
-        cache.stop_job(2).await.unwrap();
+        cache.stop_job(2, None).await.unwrap();
+        cache.stop_job(2, None).await.unwrap();
         cache.delete_job(1, None).await.unwrap();
 
         let seen: Vec<_> = changes()
@@ -1111,7 +1111,7 @@ mod tests {
         assert_eq!(cache.get_job(1).await.unwrap().group, "rcm/a");
 
         // A stopped job rclone is still ending is not a new job...
-        cache.stop_job(1).await.unwrap();
+        cache.stop_job(1, None).await.unwrap();
         assert!(!cache.adopt_job(job(1, "rcm/a", JobStatus::Running)).await);
         assert_eq!(cache.get_job(1).await.unwrap().status, JobStatus::Stopped);
         // ...nor is a call of the batch that started it, which rclone runs as a job of its own...
@@ -1523,7 +1523,7 @@ mod tests {
         assert_eq!(stats_val["eta"].as_u64().unwrap(), 18);
 
         // Stop the job and check if stats are sanitized
-        cache.stop_job(jobid).await.unwrap();
+        cache.stop_job(jobid, None).await.unwrap();
         let job = cache.get_job(jobid).await.unwrap();
         let stats_val = job.stats.unwrap();
         assert_eq!(stats_val["transferring"].as_array().unwrap().len(), 0);

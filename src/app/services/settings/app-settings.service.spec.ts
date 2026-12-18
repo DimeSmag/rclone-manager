@@ -99,7 +99,13 @@ describe('AppSettingsService', () => {
   it('reports an automation error returned after the settings were saved', async () => {
     const error = 'backendErrors.automation.executionFailed';
     apiClientMock.invoke.mockResolvedValue(error);
-    await expect(service.saveRemoteSettings('drive', {})).resolves.toBe(error);
+    await expect(service.saveRemoteSettings('drive', {}, 'Local', true)).resolves.toBe(error);
+    expect(apiClientMock.invoke).toHaveBeenCalledWith('save_remote_settings', {
+      remoteName: 'drive',
+      settings: {},
+      backendName: 'Local',
+      reportAutomationError: true,
+    });
     expect(notificationMock.showError).toHaveBeenCalledExactlyOnceWith(error);
   });
 

@@ -73,7 +73,7 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // MOUNT OPERATIONS
             (mount_remote_profile, $crate::rclone::commands::mount::mount_remote_profile, [params: $crate::utils::types::remotes::ProfileParams]);
-            (unmount_remote, $crate::rclone::commands::mount::unmount_remote, [mount_point: String, remote_name: String]);
+            (unmount_remote, $crate::rclone::commands::mount::unmount_remote, [mount_point: String, remote_name: String, backend_name: Option<String>]);
             (unmount_all_remotes, $crate::rclone::commands::mount::unmount_all_remotes, [context: $crate::rclone::commands::common::OperationContext]);
             (get_mount_types, $crate::rclone::queries::get_mount_types, []);
 
@@ -88,7 +88,7 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // SERVE OPERATIONS
             (start_serve_profile, $crate::rclone::commands::serve::start_serve_profile, [params: $crate::utils::types::remotes::ProfileParams]);
-            (stop_serve, $crate::rclone::commands::serve::stop_serve, [server_id: String, remote_name: String]);
+            (stop_serve, $crate::rclone::commands::serve::stop_serve, [server_id: String, remote_name: String, backend_name: Option<String>]);
             (stop_all_serves, $crate::rclone::commands::serve::stop_all_serves, [context: $crate::rclone::commands::common::OperationContext]);
             (get_serve_types, $crate::rclone::queries::get_serve_types, []);
             (get_serve_flags, $crate::rclone::queries::flags::get_serve_flags, [serve_type: Option<String>]);
@@ -152,7 +152,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (remove_rclone_backend_option, $crate::services::settings::rclone_backend::remove_rclone_backend_option, [block: String, option: String]);
 
             // REMOTE SETTINGS
-            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>]);
+            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>, report_automation_error: Option<bool>]);
             (delete_remote_settings, $crate::services::settings::remote::manager::delete_remote_settings, [remote_name: String]);
 
             // BACKUP & RESTORE
@@ -178,7 +178,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (get_cached_remotes, $crate::rclone::state::cache::get_cached_remotes, []);
             (get_configs, $crate::rclone::state::cache::get_configs, []);
             (refresh_configs, $crate::rclone::state::cache::refresh_configs, []);
-            (get_settings, $crate::rclone::state::cache::get_settings, []);
+            (get_settings, $crate::rclone::state::cache::get_settings, [backend_name: Option<String>]);
             (get_cached_mounted_remotes, $crate::rclone::state::cache::get_cached_mounted_remotes, []);
             (get_cached_serves, $crate::rclone::state::cache::get_cached_serves, []);
             (rename_mount_profile_in_cache, $crate::rclone::state::cache::rename_mount_profile_in_cache, [remote_name: String, old_name: String, new_name: String]);
@@ -194,7 +194,7 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // JOBS
             (get_jobs, $crate::rclone::commands::job::get_jobs, []);
-            (stop_job, $crate::rclone::commands::job::stop_job, [jobid: u64]);
+            (stop_job, $crate::rclone::commands::job::stop_job, [jobid: u64, backend_name: Option<String>]);
             (get_job_report, $crate::rclone::commands::job::get_job_report, [jobid: u64]);
             (get_job_stats, $crate::rclone::commands::job::get_job_stats, [jobid: u64, execute_id: Option<String>]);
             (delete_job, $crate::rclone::commands::job::delete_job, [jobid: u64]);
@@ -230,11 +230,12 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // QUICK RUNS (FLOW WORKSPACE)
             (list_quick_runs, $crate::services::flow::quick_run::commands::list_quick_runs, []);
-            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>]);
+            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>, report_automation_error: Option<bool>]);
             (update_quick_run, $crate::services::flow::quick_run::commands::update_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput]);
             (delete_quick_run, $crate::services::flow::quick_run::commands::delete_quick_run, [quick_run_id: String, backend_name: Option<String>]);
-            (start_quick_run, $crate::services::flow::quick_run::commands::start_quick_run, [quick_run_id: String, resync: Option<$crate::utils::types::remotes::BisyncResyncOptions>]);
-            (stop_quick_run, $crate::services::flow::quick_run::commands::stop_quick_run, [quick_run_id: String, job_id: Option<u64>]);
+            (start_quick_run, $crate::services::flow::quick_run::commands::start_quick_run, [quick_run_id: String, resync: Option<$crate::utils::types::remotes::BisyncResyncOptions>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>]);
+            (stop_quick_run, $crate::services::flow::quick_run::commands::stop_quick_run, [quick_run_id: String, job_id: Option<u64>, backend_name: Option<String>, execute_id: Option<String>, wait_for_completion: Option<bool>]);
+            (recover_quick_run_preview, $crate::services::flow::quick_run::commands::recover_quick_run_preview, [quick_run_id: String, preview: $crate::services::flow::quick_run::types::QuickRunPreview]);
 
             // WORKFLOWS (FLOW WORKSPACE)
             (list_workflows, $crate::services::flow::workflow::commands::list_workflows, []);

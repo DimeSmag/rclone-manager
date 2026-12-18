@@ -147,6 +147,14 @@ pub struct QuickRunInput {
     pub config: Value,
 }
 
+/// Identifies a wizard preview before rclone has returned a job ID.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickRunPreview {
+    pub backend_name: String,
+    pub execute_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -395,10 +395,10 @@ export class JobManagementService extends TauriBaseService {
     );
   }
 
-  async stopJob(jobid: number): Promise<void> {
+  async stopJob(jobid: number, backendName?: string): Promise<void> {
     await this.invokeWithNotification(
       'stop_job',
-      { jobid },
+      { jobid, ...(backendName !== undefined ? { backendName } : {}) },
       {
         errorKey: 'backendErrors.job.executionFailed',
         errorParams: { id: jobid.toString() },

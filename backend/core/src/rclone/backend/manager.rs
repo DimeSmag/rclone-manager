@@ -26,6 +26,7 @@ use super::{
 struct BackendState {
     jobs: Arc<JobCache>,
     remotes: Arc<RemoteCache>,
+    preview_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Inner state that must always be read/written together to avoid index drift.
@@ -164,6 +165,10 @@ impl BackendManager {
 
     pub fn job_cache_for(&self, backend_name: &str) -> Arc<JobCache> {
         self.backend_state(backend_name, |state| state.jobs.clone())
+    }
+
+    pub(crate) fn preview_lock_for(&self, backend_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.backend_state(backend_name, |state| state.preview_lock.clone())
     }
 
     pub async fn remote_cache(&self) -> Arc<RemoteCache> {

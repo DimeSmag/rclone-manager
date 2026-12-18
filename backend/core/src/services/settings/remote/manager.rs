@@ -22,12 +22,13 @@ fn merge_settings(existing: &Value, desired: &Value) -> Result<Value, String> {
     Ok(Value::Object(merged))
 }
 
-/// Saves the settings and returns any error from refreshing their automations.
+/// The wizard can request the automation error separately after a successful write.
 pub async fn save_remote_settings(
     app: AppHandle,
     remote_name: String,
     settings: Value,
     backend_name: Option<String>,
+    report_automation_error: Option<bool>,
 ) -> Result<Option<String>, String> {
     let backend_manager = app.state::<crate::rclone::backend::BackendManager>();
     let _selection = backend_manager.switch_lock.lock().await;
@@ -117,14 +118,20 @@ pub async fn save_remote_settings(
     let updated = cache
         .add_or_update_automation_for_remote(&backend.name, &remote_name, &parsed)
         .await;
-    crate::services::bridge::emit(REMOTE_SETTINGS_CHANGED, remote_name);
+    if updated.is_ok() || report_automation_error == Some(true) {
+        crate::services::bridge::emit(REMOTE_SETTINGS_CHANGED, remote_name);
+    }
     let automations = async {
         updated?;
         crate::services::automation::runtime::refresh(&app).await?;
         crate::services::automation::engine::apply_and_sync_automations(&app).await
     }
     .await;
-    Ok(automations.err())
+    if report_automation_error == Some(true) {
+        Ok(automations.err())
+    } else {
+        automations.map(|()| None)
+    }
 }
 
 pub async fn delete_remote_settings(app: AppHandle, remote_name: String) -> Result<(), String> {
@@ -521,7 +528,7 @@ mod tests {
 
             read["bisyncConfigs"]["Daily"]["rclone"]["--resync"] = json!(false);
             read["bisyncConfigs"]["Daily"]["app"]["cronEnabled"] = json!(false);
-            save_remote_settings(app.clone(), "drive".into(), read, None)
+            save_remote_settings(app.clone(), "drive".into(), read, None, Some(true))
                 .await
                 .unwrap();
             let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -560,6 +567,7 @@ mod tests {
             "drive".into(),
             json!({"bisyncConfigs": {"Daily": profile}}),
             Some("Local".into()),
+            Some(true),
         )
         .await
         .unwrap()
@@ -580,6 +588,17 @@ mod tests {
             profile["rclone"]
         );
         assert_eq!(stored["bisyncConfigs"]["Daily"]["app"]["cronEnabled"], true);
+
+        let rejected = save_remote_settings(
+            app.clone(),
+            "drive".into(),
+            json!({"copyConfigs": {"Daily": {"app": {}, "rclone": {"srcFs": "/a", "dstFs": "drive:a"}}}}),
+            Some("Local".into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected, error);
     }
 
     #[tokio::test]
@@ -609,7 +628,7 @@ mod tests {
             let mut update = original.clone();
             update["syncConfigs"]["Default"]["app"] = invalid;
             assert!(
-                save_remote_settings(app.clone(), "drive".into(), update, None)
+                save_remote_settings(app.clone(), "drive".into(), update, None, None)
                     .await
                     .is_err()
             );

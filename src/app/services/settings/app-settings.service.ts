@@ -195,12 +195,14 @@ export class AppSettingsService extends TauriBaseService {
   async saveRemoteSettings(
     remoteName: string,
     settings: Record<string, unknown>,
-    backendName?: string
+    backendName?: string,
+    reportAutomationError = false
   ): Promise<string | null> {
     const automationError = await this.invokeCommand<string | null>('save_remote_settings', {
       remoteName,
       settings,
       backendName: backendName ?? null,
+      ...(reportAutomationError ? { reportAutomationError } : {}),
     });
     if (automationError) this.notificationService.showError(automationError);
     return automationError;
@@ -215,8 +217,11 @@ export class AppSettingsService extends TauriBaseService {
    * facade loads them from here, and so does a flow that saves and then reads again: the facade's
    * copy may not have caught up with the save yet.
    */
-  async getRemoteSettings(): Promise<Record<string, Record<string, unknown>>> {
-    return this.invokeCommand('get_settings');
+  async getRemoteSettings(backendName?: string): Promise<Record<string, Record<string, unknown>>> {
+    return this.invokeCommand(
+      'get_settings',
+      backendName === undefined ? undefined : { backendName }
+    );
   }
 
   /**

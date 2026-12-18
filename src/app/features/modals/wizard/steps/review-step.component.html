@@ -174,11 +174,7 @@
 
     @let pv = state.preview();
     @if (pv.state === 'failed' && pv.error; as error) {
-      <app-alert-banner
-        severity="warning"
-        [title]="error.message | translate"
-        [description]="error.description ? (error.description | translate) : ''"
-      >
+      <app-alert-banner severity="warning" [title]="error.message | translate">
         @if (error.recover) {
           <button bannerAction matButton="outlined" type="button" (click)="state.recoverPreview()">
             <mat-icon svgIcon="refresh"></mat-icon>

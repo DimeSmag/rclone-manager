@@ -195,7 +195,7 @@ mod tests {
                 .complete_job(1, false, error.map(str::to_string))
                 .await
                 .map(|_| ()),
-            JobStatus::Stopped => cache.stop_job(1).await,
+            JobStatus::Stopped => cache.stop_job(1, None).await,
             JobStatus::Running => Ok(()),
         }
         .unwrap();

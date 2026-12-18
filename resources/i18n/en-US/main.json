@@ -4316,6 +4316,7 @@
       "profileNotRunning": "No active {{jobType}} job found for profile '{{profile}}' on {{remote}}",
       "stopped": "Job stopped",
       "failed": "Job failed",
+      "startUnconfirmed": "Could not confirm whether rclone started the job.",
       "lost": "Rclone no longer knows this job. It expired after finishing or the engine restarted, so its result is unavailable.",
       "notRetryable": "This job cannot run again: only a failed or stopped job started since the app opened can."
     },

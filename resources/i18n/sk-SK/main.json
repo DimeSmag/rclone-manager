@@ -4388,6 +4388,7 @@
       "profileNotRunning": "Pre profil '{{profile}}' na {{remote}} sa nenašla žiadna aktívna úloha typu {{jobType}}",
       "stopped": "Úloha bola zastavená",
       "failed": "Úloha zlyhala",
+      "startUnconfirmed": "Nepodarilo sa potvrdiť, či rclone spustil úlohu.",
       "lost": "Rclone už túto úlohu nepozná. Po dokončení jej platnosť vypršala alebo sa jadro reštartovalo, takže jej výsledok nie je k dispozícii.",
       "notRetryable": "Túto úlohu nemožno zopakovať: zopakovať sa dá len neúspešná alebo zastavená úloha spustená od otvorenia aplikácie."
     },

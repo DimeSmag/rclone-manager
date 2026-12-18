@@ -336,7 +336,7 @@ impl OwnJob {
             )
         };
         if self.token.is_cancelled() {
-            self.cache.stop_job(self.id).await?;
+            self.cache.stop_job(self.id, None).await?;
             announce(Run::Stopped);
             return Err(stopped);
         }
@@ -372,7 +372,7 @@ impl Drop for OwnJob {
             // A job that never finished must not stay running in the list.
             let (cache, id) = (self.cache.clone(), self.id);
             crate::utils::spawn(async move {
-                let _ = cache.stop_job(id).await;
+                let _ = cache.stop_job(id, None).await;
             });
         }
     }

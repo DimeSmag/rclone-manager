@@ -4316,6 +4316,7 @@
       "profileNotRunning": "No se encontró ningún trabajo {{jobType}} activo para el perfil '{{profile}}' en {{remote}}",
       "stopped": "Trabajo detenido",
       "failed": "El trabajo falló",
+      "startUnconfirmed": "No se pudo confirmar si rclone inició el trabajo.",
       "lost": "Rclone ya no conoce este trabajo. Caducó tras finalizar o el motor se reinició, por lo que su resultado no está disponible.",
       "notRetryable": "Este trabajo no se puede repetir: solo se puede repetir un trabajo fallido o detenido que se inició después de abrir la aplicación."
     },

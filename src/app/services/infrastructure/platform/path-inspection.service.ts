@@ -362,19 +362,20 @@ export class PathInspectionService extends TauriBaseService {
    */
   async createRequiredDirectoriesForOperation(
     opType: string,
-    rclone: Record<string, unknown>
+    rclone: Record<string, unknown>,
+    backendName?: string
   ): Promise<void> {
     if (!rclone) return;
     const pathStyle = this.pathService.enginePathStyle();
 
     if (opType === 'mount') {
       const mountPoint = rclone['mountPoint'] ?? rclone['dest'];
-      await this.createLocalDirectory(mountPoint, pathStyle, pathStyle === 'windows');
+      await this.createLocalDirectory(mountPoint, pathStyle, pathStyle === 'windows', backendName);
     } else if (opType === 'bisync') {
       const path1 = rclone['path1'] ?? rclone['source'] ?? rclone['srcFs'];
       const path2 = rclone['path2'] ?? rclone['dest'] ?? rclone['dstFs'];
-      await this.createLocalDirectory(path1, pathStyle, false);
-      await this.createLocalDirectory(path2, pathStyle, false);
+      await this.createLocalDirectory(path1, pathStyle, false, backendName);
+      await this.createLocalDirectory(path2, pathStyle, false, backendName);
     }
   }
 }

@@ -4316,6 +4316,7 @@
       "profileNotRunning": "Aucun job {{jobType}} actif trouvé pour le profil '{{profile}}' sur {{remote}}",
       "stopped": "Tâche arrêtée",
       "failed": "La tâche a échoué",
+      "startUnconfirmed": "Impossible de confirmer si rclone a lancé la tâche.",
       "lost": "Rclone ne connaît plus cette tâche. Elle a expiré après sa fin ou le moteur a redémarré, son résultat n'est donc pas disponible.",
       "notRetryable": "Ce job ne peut pas être relancé : seul un job échoué ou arrêté, lancé depuis l'ouverture de l'application, peut l'être."
     },

@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { of, Subject, Observable, filter } from 'rxjs';
@@ -257,10 +258,14 @@ describe('QuickRunService', () => {
       const automationError = 'backendErrors.automation.executionFailed';
       invokeSpy.mockResolvedValue({ ...mockQuickRun, automationError });
 
-      await expect(service.save(input, 'NAS')).resolves.toMatchObject({ id, automationError });
+      await expect(service.save(input, 'NAS', true)).resolves.toMatchObject({
+        id,
+        automationError,
+      });
       expect(invokeSpy).toHaveBeenCalledWith('create_quick_run', {
         quickRun: input,
         backendName: 'NAS',
+        reportAutomationError: true,
       });
       expect(service.quickRuns()).toEqual([mockQuickRun]);
       expect(notificationSpy.showError).toHaveBeenCalledOnce();
@@ -359,10 +364,69 @@ describe('QuickRunService', () => {
         dryRun: true,
       } as const;
 
-      await expect(service.start('qr-1', resync)).resolves.toMatchObject({ jobId: 42 });
-      expect(invokeSpy).toHaveBeenCalledWith('start_quick_run', { quickRunId: 'qr-1', resync });
-      await expect(service.stop('qr-1', 42)).resolves.toBe(true);
-      expect(invokeSpy).toHaveBeenCalledWith('stop_quick_run', { quickRunId: 'qr-1', jobId: 42 });
+      const preview = { backendName: 'Local', executeId: 'exec-1' };
+      await expect(service.start('qr-1', resync, preview)).resolves.toMatchObject({ jobId: 42 });
+      expect(invokeSpy).toHaveBeenCalledWith('start_quick_run', {
+        quickRunId: 'qr-1',
+        resync,
+        preview,
+      });
+      await expect(
+        service.stop('qr-1', { ...preview, jobId: 42, waitForCompletion: true })
+      ).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('stop_quick_run', {
+        quickRunId: 'qr-1',
+        backendName: 'Local',
+        jobId: 42,
+        executeId: 'exec-1',
+        waitForCompletion: true,
+      });
+    });
+
+    it('distinguishes rejection from a lost response at either hop and confirms recovery', async () => {
+      const preview = { backendName: 'Local', executeId: 'exec-1' };
+      invokeSpy.mockResolvedValue([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockRejectedValueOnce(
+        new Error('Preview rejected', {
+          cause: new HttpErrorResponse({
+            status: 500,
+            error: { success: false, error: 'Preview rejected' },
+          }),
+        })
+      );
+      await expect(service.start('qr-1', undefined, preview)).resolves.toBeNull();
+
+      const appUnreachable = new Error('Cannot reach the API server.', {
+        cause: new HttpErrorResponse({ status: 0 }),
+      });
+      const rcloneUnconfirmed = new Error('backendErrors.job.startUnconfirmed', {
+        cause: new HttpErrorResponse({
+          status: 500,
+          error: { success: false, error: 'backendErrors.job.startUnconfirmed' },
+        }),
+      });
+      for (const error of [appUnreachable, rcloneUnconfirmed]) {
+        invokeSpy.mockRejectedValueOnce(error);
+        await expect(service.start('qr-1', undefined, preview)).rejects.toBe(error);
+        expect(invokeSpy).toHaveBeenLastCalledWith('start_quick_run', {
+          quickRunId: 'qr-1',
+          preview,
+        });
+        expect(service.quickRuns()).toEqual([mockQuickRun]);
+      }
+
+      invokeSpy.mockRejectedValueOnce(appUnreachable);
+      await expect(service.recoverPreview('qr-1', preview)).resolves.toBe(false);
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
+
+      invokeSpy.mockResolvedValueOnce(null).mockResolvedValueOnce([]);
+      await expect(service.recoverPreview('qr-1', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('recover_quick_run_preview', {
+        quickRunId: 'qr-1',
+        preview,
+      });
+      expect(service.quickRuns()).toEqual([]);
     });
 
     it('refreshes the stored Quick Runs when a confirmed resync is rejected', async () => {
@@ -385,7 +449,9 @@ describe('QuickRunService', () => {
     it('leaves an exact stop failure for the wizard to report', async () => {
       const notifications = TestBed.inject(NotificationService);
       invokeSpy.mockRejectedValue(new Error('Could not stop'));
-      await expect(service.stop('qr-1', 42)).resolves.toBe(false);
+      await expect(
+        service.stop('qr-1', { backendName: 'Local', jobId: 42, executeId: 'exec-1' })
+      ).resolves.toBe(false);
       expect(notifications.showError).not.toHaveBeenCalled();
       await service.stop('qr-1');
       expect(notifications.showError).toHaveBeenCalledTimes(1);

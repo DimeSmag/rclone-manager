@@ -4316,6 +4316,7 @@
       "profileNotRunning": "Nenhuma tarefa {{jobType}} ativa encontrada para o perfil '{{profile}}' em {{remote}}",
       "stopped": "Tarefa interrompida",
       "failed": "A tarefa falhou",
+      "startUnconfirmed": "Não foi possível confirmar se o rclone iniciou a tarefa.",
       "lost": "O Rclone não reconhece mais esta tarefa. Ela expirou após terminar ou o motor foi reiniciado, então o resultado não está disponível.",
       "notRetryable": "Esta tarefa não pode ser repetida: só é possível repetir uma tarefa que falhou ou foi parada e que foi iniciada depois que o app foi aberto."
     },

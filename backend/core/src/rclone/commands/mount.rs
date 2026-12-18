@@ -315,8 +315,12 @@ pub async fn unmount_remote(
     app: AppHandle,
     mount_point: String,
     remote_name: String,
+    backend_name: Option<String>,
 ) -> Result<String, String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     unmount_remote_on_backend(app, backend, mount_point, remote_name).await
 }
 

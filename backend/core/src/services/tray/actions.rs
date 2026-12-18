@@ -78,11 +78,11 @@ fn dispatch(app: &AppHandle, action: TrayAction) {
         }
         TrayAction::StartQuickRun(id) => run_action(
             format!("start quick run {id}"),
-            quick_run::start_quick_run(app.clone(), id, None),
+            quick_run::start_quick_run(app.clone(), id, None, None),
         ),
         TrayAction::StopQuickRun(id) => run_action(
             format!("stop quick run {id}"),
-            quick_run::stop_quick_run(app.clone(), id, None),
+            quick_run::stop_quick_run(app.clone(), id, None, None, None, None),
         ),
         TrayAction::StartWorkflow(id) => run_action(
             format!("start workflow {id}"),

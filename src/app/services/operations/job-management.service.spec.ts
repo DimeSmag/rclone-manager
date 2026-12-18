@@ -75,6 +75,36 @@ describe('JobManagementService', () => {
     expect(mockApiClient.invoke).toHaveBeenCalledWith('get_jobs', undefined);
   });
 
+  it('passes one-time profile resync and noCache in params, and omits resync on an ordinary start', async () => {
+    const params = {
+      remoteName: 'drive',
+      profileName: 'Daily',
+      noCache: true,
+      backendName: 'Local',
+    };
+    const resync = {
+      backendName: 'Local',
+      path1: '/folder',
+      path2: 'drive:folder',
+      dryRun: true,
+      mode: 'newer',
+    } as const;
+    mockApiClient.invoke.mockResolvedValue(7);
+
+    await expect(service.startProfileBatch('Bisync', { ...params, resync })).resolves.toBe(7);
+    expect(mockApiClient.invoke).toHaveBeenLastCalledWith('start_profile_batch', {
+      transferType: 'bisync',
+      params: { ...params, resync },
+    });
+
+    await expect(service.startProfileBatch('Bisync', params)).resolves.toBe(7);
+    expect(mockApiClient.invoke).toHaveBeenLastCalledWith('start_profile_batch', {
+      transferType: 'bisync',
+      params,
+    });
+    expect(mockApiClient.invoke.mock.lastCall?.[1].params).not.toHaveProperty('resync');
+  });
+
   describe('Workflow Node Job Lookups', () => {
     beforeEach(() => {
       const jobs: JobInfo[] = [

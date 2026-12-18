@@ -1195,7 +1195,6 @@ describe('WizardState', () => {
       const error = new WizardPreviewError(
         'modals.bisyncResync.previewCancelFailed',
         canRetry ? recover : undefined,
-        '',
         canRetry
       );
       recover.mockRejectedValue(error);
@@ -1232,6 +1231,31 @@ describe('WizardState', () => {
       expect(wizard.preview).toHaveBeenCalledTimes(2);
     }
   );
+
+  it('blocks Preview and Apply after losing the start response without cancelling', async () => {
+    const component = await create();
+    component.chooseGoal('download');
+    await settle();
+    toReview(component);
+    const recover = vi.fn().mockResolvedValue(undefined);
+    let rejectPreview!: (error: Error) => void;
+    wizard.preview.mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)));
+    const running = component.runPreview();
+    expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
+    rejectPreview(new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover, true));
+    await running;
+
+    component.acknowledgePreviewFailure();
+    await component.runPreview();
+    await component.apply();
+    expect(component.previewBlocksStart()).toBe(true);
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
+    expect(wizard.apply).not.toHaveBeenCalled();
+
+    await component.recoverPreview();
+    expect(component.preview()).toEqual({ state: 'idle' });
+    expect(component.previewBlocksStart()).toBe(false);
+  });
 
   it('shows the initial Resync warning on Review and forwards the selected mode', async () => {
     const state = await create(null, true);

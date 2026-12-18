@@ -570,12 +570,34 @@ async fn send_job_request(
         }
     }
 
+    let unconfirmed_start = |error: String| {
+        if metadata.dry_run
+            && matches!(
+                metadata.starter,
+                Some(Starter::QuickRun { workflow: None, .. })
+            )
+        {
+            warn!(
+                "Could not confirm submission of '{}': {error}",
+                metadata.group_name()
+            );
+            crate::localized_error!("backendErrors.job.startUnconfirmed")
+        } else {
+            error
+        }
+    };
     let response_json = transport
         .rpc(endpoint, Some(&payload))
         .await
-        .map_err(|e| crate::localized_error!("backendErrors.request.failed", "error" => e))?;
+        .map_err(|error| {
+            let message = crate::localized_error!("backendErrors.request.failed", "error" => error);
+            match error {
+                BackendError::Rpc { status, .. } if !matches!(status, 502..=504) => message,
+                _ => unconfirmed_start(message),
+            }
+        })?;
 
-    let jobid = parse_job_response(&response_json)?;
+    let jobid = parse_job_response(&response_json).map_err(unconfirmed_start)?;
 
     let redacted_payload = redact_value(&payload, app);
 
@@ -1231,8 +1253,15 @@ async fn collect_final_stats(
     stats
 }
 
-pub async fn stop_job(app: AppHandle, jobid: u64) -> Result<(), String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+pub async fn stop_job(
+    app: AppHandle,
+    jobid: u64,
+    backend_name: Option<String>,
+) -> Result<(), String> {
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     stop_job_on_backend(app, backend, jobid).await
 }
 
@@ -1313,7 +1342,7 @@ pub(crate) async fn stop_job_on_backend(
         }
     }
 
-    job_cache.stop_job(jobid).await?;
+    job_cache.stop_job(jobid, None).await?;
 
     log_operation(
         LogLevel::Info,
@@ -1325,6 +1354,26 @@ pub(crate) async fn stop_job_on_backend(
 
     info!("Stopped job {jobid}");
     Ok(())
+}
+
+pub(crate) async fn stop_rclone_job_group(
+    transport: &dyn RcloneTransport,
+    group: &str,
+) -> Result<(), BackendError> {
+    match transport
+        .rpc_with_timeout(
+            job::STOPGROUP,
+            Some(&json!({ "group": group })),
+            Duration::from_secs(10),
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(BackendError::Rpc { ref message, .. }) if message.contains("no jobs in group") => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn stop_jobs_by_group(app: AppHandle, group: String) -> Result<(), String> {
@@ -1350,30 +1399,15 @@ pub async fn stop_jobs_by_group(app: AppHandle, group: String) -> Result<(), Str
         }
     }
 
-    if rclone_jobs {
-        let stop_result = transport
-            .rpc_with_timeout(
-                job::STOPGROUP,
-                Some(&json!({ "group": group })),
-                Duration::from_secs(10),
-            )
-            .await;
-
-        match stop_result {
-            Ok(_) => {}
-            Err(BackendError::Rpc { ref message, .. }) if message.contains("no jobs in group") => {}
-            Err(e) => {
-                let error = e.to_string();
-                error!("Failed to stop jobs in group {group}: {error}");
-                return Err(error);
-            }
-        }
+    if rclone_jobs && let Err(error) = stop_rclone_job_group(transport.as_ref(), &group).await {
+        error!("Failed to stop jobs in group {group}: {error}");
+        return Err(error.to_string());
     }
 
     // Also the jobs that joined the group meanwhile: rclone stopped them too.
     for job in job_cache.get_active_jobs().await {
         if job.group == group {
-            let _ = job_cache.stop_job(job.jobid).await;
+            let _ = job_cache.stop_job(job.jobid, None).await;
         }
     }
 
@@ -1432,62 +1466,33 @@ mod tests {
         assert_eq!(request.payload["inputs"].as_array().unwrap().len(), 3);
     }
 
-    #[tokio::test]
-    async fn bisync_resync_cannot_be_retried_after_failure_or_stop() {
-        let app = AppHandle::default();
-        app.manage(BackendManager::new());
-        let cache = selected_jobs(&app).await;
-        let batch = json!({"inputs": [{"_path": "sync/bisync", "resync": true}]});
-        let normal = JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:")
-            .with_starter(Some(Starter::profile("Daily")));
-        assert!(JobRequest::for_retry(job::BATCH, &batch, &normal).is_some());
-
-        for (jobid, dry_run) in [(1, false), (2, true)] {
-            let mut metadata = normal.clone().with_dry_run(dry_run);
-            metadata.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
-                backend_name: "Local".into(),
-                path1: "/local".into(),
-                path2: "drive:".into(),
-                dry_run,
-                mode: None,
-            });
-            let request = JobRequest::for_retry(job::BATCH, &batch, &metadata);
-            assert!(request.is_none());
-            let serialized = serde_json::to_value(&metadata).unwrap();
-            assert!(serialized.get("resync").is_none());
-            assert!(
-                serde_json::from_value::<JobMetadata>(serialized)
-                    .unwrap()
-                    .resync
-                    .is_none()
-            );
-            let (_, adopted, _) = adoptable_job(&json!({
-                "id": jobid,
-                "finished": false,
-                "group": metadata.group_name(),
-            }))
-            .unwrap();
-            assert!(adopted.resync.is_none());
-            cache
-                .create_job(jobid, metadata, "Local".into(), None)
-                .await;
-            if dry_run {
-                cache.stop_job(jobid).await.unwrap();
-            } else {
-                cache
-                    .complete_job(jobid, false, Some("test failure".into()))
-                    .await
-                    .unwrap();
-            }
-            let info = serde_json::to_value(cache.get_job(jobid).await.unwrap()).unwrap();
-            assert_eq!(info["retryable"], false);
-            assert!(
-                retry_job(app.clone(), jobid)
-                    .await
-                    .unwrap_err()
-                    .contains("backendErrors.job.notRetryable")
-            );
-        }
+    #[test]
+    fn bisync_resync_is_not_serialized_or_recovered_from_a_job_group() {
+        let mut metadata =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:")
+                .with_starter(Some(Starter::profile("Daily")));
+        metadata.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
+            backend_name: "Local".into(),
+            path1: "/local".into(),
+            path2: "drive:".into(),
+            dry_run: false,
+            mode: None,
+        });
+        let serialized = serde_json::to_value(&metadata).unwrap();
+        assert!(serialized.get("resync").is_none());
+        assert!(
+            serde_json::from_value::<JobMetadata>(serialized)
+                .unwrap()
+                .resync
+                .is_none()
+        );
+        let (_, adopted, _) = adoptable_job(&json!({
+            "id": 1,
+            "finished": false,
+            "group": metadata.group_name(),
+        }))
+        .unwrap();
+        assert!(adopted.resync.is_none());
     }
 
     #[test]

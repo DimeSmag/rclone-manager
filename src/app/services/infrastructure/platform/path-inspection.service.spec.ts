@@ -537,12 +537,20 @@ describe('PathInspectionService', () => {
       );
     });
 
-    it('should create required directories for bisync operation', async () => {
+    it('checks the confirmed backend when preparing each bisync directory', async () => {
       const rclone = { path1: '/local/source', path2: '/local/dest' };
+      const changed = new Error('Backend selection changed');
+      mockRemoteFileOps.makeDirectory
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(changed);
 
-      await service.createRequiredDirectoriesForOperation('bisync', rclone);
-
-      expect(mockRemoteFileOps.makeDirectory).toHaveBeenCalledTimes(2);
+      await expect(
+        service.createRequiredDirectoriesForOperation('bisync', rclone, 'Local')
+      ).rejects.toBe(changed);
+      expect(mockRemoteFileOps.makeDirectory.mock.calls).toEqual([
+        ['/', 'home/user/path', undefined, undefined, 'Local'],
+        ['/', 'home/user/path', undefined, undefined, 'Local'],
+      ]);
     });
 
     it('should do nothing if rclone config is empty or paths are remote', async () => {

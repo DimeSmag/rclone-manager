@@ -43,6 +43,7 @@ import { JobManagementService } from '../operations/job-management.service';
 import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
 import { QuickRunService } from './quick-run.service';
+import { generatePrefixedId } from 'src/app/shared/utils';
 import { FILE_REPORT_OPERATIONS } from 'src/app/shared/utils/job-report.util';
 import {
   ExistingSetup,
@@ -71,7 +72,6 @@ export class WizardPreviewError extends Error {
   constructor(
     key: 'modals.bisyncResync.previewCancelFailed' | 'modals.bisyncResync.previewCleanupFailed',
     readonly recover?: () => Promise<void>,
-    readonly description = '',
     readonly awaitingStop = false
   ) {
     super(key);
@@ -117,6 +117,7 @@ export type SetupIdentity = Pick<ExistingSetup, 'kind' | 'id' | 'name' | 'remote
 
 /** What it takes to take a setup back: its name, and for a Quick Run its id. */
 export interface WizardSetupRef {
+  readonly backendName: string;
   readonly name: string;
   readonly destination?: WizardDestination;
   readonly quickRun?: { readonly id: string };
@@ -124,6 +125,7 @@ export interface WizardSetupRef {
 }
 
 export interface WizardApplyResult {
+  readonly backendName: string;
   readonly destination: WizardDestination;
   /** The name of the Quick Run or of the profile that was saved. */
   readonly name: string;
@@ -364,7 +366,11 @@ export class WizardService extends TauriBaseService {
     if (input.operationType === 'bisync' && (!resync || resync.backendName !== backendName)) {
       throw new Error('backendErrors.operations.bisyncTargetChanged');
     }
-    const saved = await this.quickRuns.save({ ...asDryRun(input), name: previewName }, backendName);
+    const saved = await this.quickRuns.save(
+      { ...asDryRun(input), name: previewName },
+      backendName,
+      true
+    );
     if (!saved) return null;
     let cleanupPending = true;
     const removePreview = async (): Promise<void> => {
@@ -377,37 +383,35 @@ export class WizardService extends TauriBaseService {
       }
       cleanupPending = false;
     };
-    let cancellationError: WizardPreviewError | undefined;
+    let awaitingStop = false;
+    const preview = { backendName, executeId: generatePrefixedId('preview') };
+    const recover = async (): Promise<void> => {
+      if (!(await this.quickRuns.recoverPreview(saved.id, preview))) {
+        throw new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover, true);
+      }
+      cleanupPending = false;
+    };
     try {
       if (signal?.aborted || saved.automationError) return null;
-      const execution =
-        resync && input.operationType === 'bisync'
-          ? await this.quickRuns.start(saved.id, { ...resync, dryRun: true })
-          : await this.quickRuns.start(saved.id);
-      if (!execution) {
-        if (signal?.aborted) {
-          cancellationError = new WizardPreviewError('modals.bisyncResync.previewCancelFailed');
-        }
+      const confirmed =
+        resync && input.operationType === 'bisync' ? { ...resync, dryRun: true } : undefined;
+      const execution = await this.quickRuns.start(saved.id, confirmed, preview).catch(() => {
+        awaitingStop = true;
         return null;
-      }
+      });
+      if (!execution) return null;
       const { jobId, executeId } = execution;
-      const stop = (): Promise<boolean> =>
-        jobId === undefined
-          ? Promise.resolve(false)
-          : this.quickRuns.stop(saved.id, jobId).catch(() => false);
-      const recover = async (): Promise<void> => {
-        if (!(await stop()))
-          throw new WizardPreviewError(
-            'modals.bisyncResync.previewCancelFailed',
-            recover,
-            '',
-            true
-          );
-        await removePreview();
-      };
       let stopped: Promise<boolean> | undefined;
       const cancel = (): void => {
-        stopped ??= stop();
+        stopped ??=
+          jobId === undefined
+            ? recover().then(() => true)
+            : this.quickRuns.stop(saved.id, {
+                backendName,
+                jobId,
+                executeId,
+                waitForCompletion: true,
+              });
       };
       signal?.addEventListener('abort', cancel, { once: true });
       try {
@@ -424,7 +428,7 @@ export class WizardService extends TauriBaseService {
             throw new Error(job.error || job.stats.lastError);
           }
         } catch (error) {
-          if (jobId !== undefined) cancel();
+          cancel();
           throw error;
         }
         if (signal?.aborted) return null;
@@ -438,29 +442,14 @@ export class WizardService extends TauriBaseService {
         throw error;
       } finally {
         signal?.removeEventListener('abort', cancel);
-        if (stopped && !(await stopped)) {
-          const awaitingStop = jobId !== undefined;
-          cancellationError = new WizardPreviewError(
-            'modals.bisyncResync.previewCancelFailed',
-            awaitingStop ? recover : undefined,
-            '',
-            awaitingStop
-          );
-        }
+        if (stopped) awaitingStop = !(await stopped.catch(() => false));
       }
     } finally {
-      const cleanup = cancellationError?.awaitingStop ? Promise.resolve() : removePreview();
-      await cleanup.finally(() => {
-        if (!cancellationError) return;
-        if (cleanupPending && !cancellationError.awaitingStop) {
-          throw new WizardPreviewError(
-            'modals.bisyncResync.previewCancelFailed',
-            removePreview,
-            'modals.bisyncResync.previewCleanupFailed'
-          );
-        }
-        throw cancellationError;
-      });
+      await (awaitingStop
+        ? Promise.reject(
+            new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover, true)
+          )
+        : removePreview());
     }
   }
 
@@ -518,12 +507,12 @@ export class WizardService extends TauriBaseService {
       throw new Error('backendErrors.operations.bisyncTargetChanged');
     }
     await this.pathInspection
-      .createRequiredDirectoriesForOperation(input.operationType, input.config.rclone)
+      .createRequiredDirectoriesForOperation(input.operationType, input.config.rclone, backendName)
       .catch(error => console.warn('[Wizard] Could not prepare the folders:', error));
 
     const result =
       options.destination === 'profile'
-        ? await this.startProfile(input, options.onStarted, resync)
+        ? await this.startProfile(input, backendName, options.onStarted, resync)
         : await this.startQuickRun(input, backendName, options.onStarted, resync);
     if (!result) return null;
 
@@ -545,17 +534,21 @@ export class WizardService extends TauriBaseService {
     onStarted?: (executeId: string) => void,
     resync?: BisyncResyncOptions
   ): Promise<WizardApplyResult | null> {
-    const saved = await this.quickRuns.save(input, backendName);
+    const saved = resync
+      ? await this.quickRuns.save(input, backendName, true)
+      : await this.quickRuns.save(input, backendName);
     if (!saved) return null;
     const { automationError, ...quickRun } = saved;
-    if (resync && automationError) {
-      return { destination: 'quick_run', name: quickRun.name, quickRun, execution: null };
+    if (automationError) {
+      return resync
+        ? { destination: 'quick_run', backendName, name: quickRun.name, quickRun, execution: null }
+        : null;
     }
     const execution = resync
       ? await this.quickRuns.start(quickRun.id, resync).catch(() => null)
       : await this.quickRuns.start(quickRun.id);
     if (execution?.executeId) onStarted?.(execution.executeId);
-    return { destination: 'quick_run', name: quickRun.name, quickRun, execution };
+    return { destination: 'quick_run', backendName, name: quickRun.name, quickRun, execution };
   }
 
   /**
@@ -567,35 +560,45 @@ export class WizardService extends TauriBaseService {
   }
 
   /** The remote's settings as the settings file holds them now. */
-  private async remoteSettings(remoteName: string): Promise<Record<string, unknown>> {
-    const all = await this.appSettings.getRemoteSettings();
+  private async remoteSettings(
+    remoteName: string,
+    backendName?: string
+  ): Promise<Record<string, unknown>> {
+    const all = await this.appSettings.getRemoteSettings(backendName);
     return all[remoteName] ?? {};
   }
 
   private async startProfile(
     input: QuickRunInput,
+    backendName: string,
     onStarted?: (executeId: string) => void,
     resync?: BisyncResyncOptions
   ): Promise<WizardApplyResult | null> {
     const { remoteName, operationType } = input;
-    const profile = buildPlanProfile(input, await this.remoteSettings(remoteName));
+    const profile = buildPlanProfile(input, await this.remoteSettings(remoteName, backendName));
     if (!profile) return null;
     const automationError = resync
-      ? await this.appSettings.saveRemoteSettings(remoteName, profile.settings, resync.backendName)
-      : await this.appSettings.saveRemoteSettings(remoteName, profile.settings);
-    if (resync && automationError) {
-      return { destination: 'profile', name: profile.name, execution: null };
+      ? await this.appSettings.saveRemoteSettings(remoteName, profile.settings, backendName, true)
+      : await this.appSettings.saveRemoteSettings(remoteName, profile.settings, backendName);
+    if (automationError) {
+      if (!resync) throw new Error(automationError);
+      return { destination: 'profile', backendName, name: profile.name, execution: null };
     }
 
     let execution: WizardExecution;
     if (operationType === 'mount') {
-      await this.mounts.mountRemoteProfile(remoteName, profile.name, 'dashboard');
+      await this.mounts.mountRemoteProfile(
+        remoteName,
+        profile.name,
+        'dashboard',
+        undefined,
+        backendName
+      );
       execution = {};
     } else if (operationType === 'serve') {
-      const started = await this.serves.startServeProfile(remoteName, profile.name);
+      const started = await this.serves.startServeProfile(remoteName, profile.name, backendName);
       execution = { serveAddr: started.addr };
     } else {
-      const backendName = resync?.backendName ?? this.backend.activeBackend();
       try {
         const jobId = await this.jobs.startProfileBatch(
           BATCH_OP_LABELS[operationType as SyncOperationType],
@@ -603,6 +606,7 @@ export class WizardService extends TauriBaseService {
             remoteName,
             profileName: profile.name,
             source: 'dashboard',
+            backendName,
             ...(resync ? { resync } : {}),
           }
         );
@@ -614,7 +618,7 @@ export class WizardService extends TauriBaseService {
         execution = {};
       }
     }
-    return { destination: 'profile', name: profile.name, execution };
+    return { destination: 'profile', backendName, name: profile.name, execution };
   }
 
   /**
@@ -626,27 +630,29 @@ export class WizardService extends TauriBaseService {
     remoteName: string,
     operationType: PrimaryActionType
   ): Promise<void> {
-    const { quickRun } = result;
+    const { quickRun, backendName } = result;
+    if (backendName !== this.backend.activeBackend()) {
+      throw new Error('backendErrors.operations.bisyncTargetChanged');
+    }
     if (quickRun) {
-      await this.quickRuns.stop(quickRun.id);
-      await this.quickRuns.remove(quickRun.id);
-      if (this.quickRuns.quickRuns().some(q => q.id === quickRun.id)) {
+      await this.quickRuns.stop(quickRun.id, { backendName });
+      if (!(await this.quickRuns.remove(quickRun.id, backendName))) {
         throw new Error('The Quick Run could not be removed');
       }
       return;
     }
     for (const mount of this.mounts.getMountsForRemoteProfile(remoteName, result.name)) {
-      await this.mounts.unmountRemote(mount.mount_point, remoteName);
+      await this.mounts.unmountRemote(mount.mount_point, remoteName, backendName);
     }
     for (const serve of this.serves.getServesForRemoteProfile(remoteName, result.name)) {
-      await this.serves.stopServe(serve.id, remoteName);
+      await this.serves.stopServe(serve.id, remoteName, backendName);
     }
-    if (result.execution?.executeId) await this.cancel(result.execution.executeId);
+    if (result.execution?.executeId) await this.cancel(result.execution.executeId, backendName);
     const configKey = REMOTE_CONFIG_KEYS[operationType];
-    const settings = await this.remoteSettings(remoteName);
+    const settings = await this.remoteSettings(remoteName, backendName);
     const profiles = { ...(settings[configKey] as Record<string, unknown> | undefined) };
     delete profiles[result.name];
-    await this.appSettings.saveRemoteSettings(remoteName, { [configKey]: profiles });
+    await this.appSettings.saveRemoteSettings(remoteName, { [configKey]: profiles }, backendName);
   }
 
   /**
@@ -693,9 +699,11 @@ export class WizardService extends TauriBaseService {
   }
 
   /** Stops the live job of a setup that is being removed. */
-  async cancel(executeId: string): Promise<void> {
+  async cancel(executeId: string, backendName: string): Promise<void> {
     const job = this.job(executeId);
-    if (job && job.status === JOB_STATUS.Running) await this.jobs.stopJob(job.jobid);
+    if (job?.backend_name === backendName && job.status === JOB_STATUS.Running) {
+      await this.jobs.stopJob(job.jobid, backendName);
+    }
   }
 
   /** The system folder picker, for the folder a Windows mount is made in. */
