@@ -1498,14 +1498,180 @@ mod batch_tests {
     }
 
     #[tokio::test]
+    async fn undo_finds_an_unacknowledged_resync_on_its_own_backend() {
+        use crate::rclone::commands::job::stop_resync_execution;
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+        let fixture = BatchBackend::new(vec![], false).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager = rcman::SettingsManager::builder("undo", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("workflows").with_profiles())
+            .build()
+            .unwrap();
+        let manager = fixture.app.state::<BackendManager>();
+        let backend = Backend::new_remote(
+            "Original",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        manager
+            .add(&settings, backend.clone(), Default::default())
+            .await
+            .unwrap();
+        manager
+            .set_runtime_info(
+                "Original",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            manager
+                .job_cache_for("Original")
+                .get_jobs()
+                .await
+                .is_empty()
+        );
+
+        let starter = Starter::profile("Keep in sync");
+        let metadata = JobMetadata::new("drive", JobType::Bisync, vec![], "")
+            .with_starter(Some(starter.clone()));
+        let other = metadata
+            .clone()
+            .with_execute_id(Some("other-run".into()))
+            .group_name();
+        let mut metadata = metadata.with_execute_id(Some("lost-reply".into()));
+        metadata.resync = Some(BisyncResyncOptions {
+            backend_name: "Original".into(),
+            path1: "drive:folder".into(),
+            path2: "/target".into(),
+            dry_run: false,
+            mode: None,
+        });
+        let server = crate::utils::spawn(async move {
+            let (stream, path, _) = read_rpc(&listener).await;
+            assert_eq!(path, "/operations/stat");
+            respond(stream, "200 OK", json!({"item": {"IsDir": true}})).await;
+            let (stream, path, body) = read_rpc(&listener).await;
+            assert_eq!(path, "/job/batch");
+            assert_eq!(body["inputs"][0]["resync"], true);
+            let group = body["_group"].as_str().unwrap().to_string();
+            // rclone accepted the Resync, but the app received no response.
+            drop(stream);
+
+            for attempt in 0..3 {
+                let (stream, path, _) = read_rpc(&listener).await;
+                assert_eq!(path, "/job/list");
+                let ids = if attempt == 0 {
+                    json!([])
+                } else {
+                    json!([7, 8])
+                };
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"jobids": ids, "executeId": "rclone"}),
+                )
+                .await;
+                if attempt == 0 {
+                    continue;
+                }
+
+                let (stream, path, _) = read_rpc(&listener).await;
+                assert_eq!(path, "/job/batch");
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"results": [
+                        {"id": 7, "group": group, "finished": false, "executeId": "rclone"},
+                        {"id": 8, "group": other, "finished": false, "executeId": "rclone"}
+                    ]}),
+                )
+                .await;
+
+                let (stream, path, body) = read_rpc(&listener).await;
+                assert_eq!(path, "/job/stopgroup");
+                assert_eq!(body["group"], group);
+                if attempt == 1 {
+                    respond(
+                        stream,
+                        "503 Service Unavailable",
+                        json!({"error": "unavailable"}),
+                    )
+                    .await;
+                    continue;
+                }
+                respond(stream, "200 OK", json!({})).await;
+                let (stream, path, body) = read_rpc(&listener).await;
+                assert_eq!(path, "/job/status");
+                assert_eq!(body["jobid"], 7);
+                respond(stream, "200 OK", json!({"group": group, "finished": true})).await;
+            }
+        });
+
+        let common = parse_common_config(
+            &json!({"rclone": {"path1": "drive:folder", "path2": "/target"}}),
+            &json!({"name": "drive"}),
+        )
+        .unwrap();
+        assert_eq!(
+            submit_transfer_batch(
+                fixture.app.clone(),
+                backend,
+                OperationType::Bisync,
+                vec![("drive:folder".into(), "/target".into())],
+                &common,
+                ChainMode::Background,
+                metadata,
+            )
+            .await
+            .unwrap_err(),
+            crate::localized_error!("backendErrors.job.startUnconfirmed"),
+        );
+        assert_ne!(manager.get_active_name().await, "Original");
+        assert!(
+            manager
+                .job_cache_for("Original")
+                .get_jobs()
+                .await
+                .is_empty()
+        );
+
+        let stop = || {
+            stop_resync_execution(
+                fixture.app.clone(),
+                "Original".into(),
+                "lost-reply".into(),
+                "drive".into(),
+                starter.clone(),
+                false,
+            )
+        };
+        assert!(stop().await.is_err());
+        assert!(stop().await.is_err());
+        stop().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn wizard_preview_recovers_with_or_without_a_started_rclone_job() {
         use crate::rclone::state::automations::AutomationsCache;
         use crate::services::automation::{
             engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
         };
         use crate::services::flow::quick_run::{
-            commands::{get_quick_run, recover_quick_run_preview, start_quick_run},
-            types::{QuickRun, QuickRunPreview},
+            commands::{
+                create_quick_run, get_quick_run, recover_quick_run_preview, start_quick_run,
+                update_quick_run,
+            },
+            types::{QuickRunInput, QuickRunPreview},
         };
         use crate::services::settings::{AppSettingsManager, schema::AppSettings};
         use tokio::sync::oneshot;
@@ -1549,19 +1715,6 @@ mod batch_tests {
                     },
                 )
                 .await;
-            let preset = QuickRun {
-                id: "tmp".into(),
-                name: "Preview".into(),
-                description: None,
-                operation_type: OperationType::Bisync,
-                remote_name: "drive".into(),
-                config: json!({"rclone": {"path1": "drive:folder", "path2": "/target", "dry_run": true}}),
-            };
-            settings
-                .sub_settings("quick_runs")
-                .unwrap()
-                .set(&preset.id, &preset)
-                .unwrap();
             let cache = manager.job_cache_for("Fixture");
             let app = AppHandle::default();
             app.manage(settings);
@@ -1588,6 +1741,118 @@ mod batch_tests {
                 dry_run: true,
                 mode: None,
             };
+
+            let input = QuickRunInput {
+                id: None,
+                name: "Preview".into(),
+                description: None,
+                operation_type: OperationType::Bisync,
+                remote_name: "drive".into(),
+                config: json!({"rclone": {"path1": "drive:folder", "path2": "/target", "dry_run": true}}),
+            };
+            let create = |input, preview| {
+                create_quick_run(
+                    app.clone(),
+                    input,
+                    Some("Fixture".into()),
+                    Some(true),
+                    preview,
+                )
+            };
+            let permanent = create(input.clone(), None).await.unwrap().quick_run.id;
+            let temporary = create(input.clone(), Some(preview()))
+                .await
+                .unwrap()
+                .quick_run
+                .id;
+            let mut without_dry_run = input.clone();
+            without_dry_run.config["rclone"]["dry_run"] = json!(false);
+            let unsafe_owner = QuickRunPreview {
+                execute_id: "unsafe-execution".into(),
+                ..preview()
+            };
+            let unsafe_preview = create(without_dry_run, Some(unsafe_owner.clone()))
+                .await
+                .unwrap()
+                .quick_run
+                .id;
+            let settings = app.state::<AppSettingsManager>();
+            assert!(
+                recover_quick_run_preview(app.clone(), permanent.clone(), preview())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                start_quick_run(
+                    app.clone(),
+                    permanent.clone(),
+                    Some(resync()),
+                    Some(preview()),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            let wrong_preview = QuickRunPreview {
+                execute_id: "another-execution".into(),
+                ..preview()
+            };
+            assert!(
+                recover_quick_run_preview(app.clone(), temporary.clone(), wrong_preview.clone())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                start_quick_run(
+                    app.clone(),
+                    temporary.clone(),
+                    Some(resync()),
+                    Some(wrong_preview),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                start_quick_run(app.clone(), temporary.clone(), None, None, None)
+                    .await
+                    .is_err()
+            );
+            let mut edited = input.clone();
+            edited.id = Some(temporary.clone());
+            edited.config["rclone"]["path2"] = json!("/another-target");
+            assert!(update_quick_run(app.clone(), edited).await.is_err());
+            let manager = app.state::<BackendManager>();
+            let previews = manager.preview_runs_for("Fixture");
+            assert_eq!(
+                previews.lock().await.active["preview-exec"].config["rclone"]["path2"],
+                "/target"
+            );
+            assert!(
+                start_quick_run(
+                    app.clone(),
+                    unsafe_preview.clone(),
+                    None,
+                    Some(unsafe_owner),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                previews
+                    .lock()
+                    .await
+                    .active
+                    .contains_key("unsafe-execution")
+            );
+            assert!(get_quick_run(&settings, &permanent).unwrap().is_some());
+            // None of these requests should have reached rclone.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err()
+            );
 
             let (submitted, submission_started) = oneshot::channel();
             let (release_submission, submission_released) = oneshot::channel();
@@ -1658,25 +1923,23 @@ mod batch_tests {
                         .await;
                     }
                 }
+                listener
             });
 
             tokio::time::timeout(Duration::from_secs(7), async {
-                let settings = app.state::<AppSettingsManager>();
-                let recovery = recover_quick_run_preview(app.clone(), "tmp".into(), preview());
+                let recovery = recover_quick_run_preview(app.clone(), temporary.clone(), preview());
                 tokio::pin!(recovery);
                 if reached_rclone {
                     let start = crate::utils::spawn(start_quick_run(
-                        app.clone(), "tmp".into(), Some(resync()), Some(preview())
+                        app.clone(), temporary.clone(), Some(resync()), Some(preview()), None
                     ));
                     submission_started.await.unwrap();
 
-                    let lock = app.state::<BackendManager>().preview_lock_for("Fixture");
-                    assert!(lock.try_lock().is_err(), "Start released the preview lock before submission ended");
+                    assert!(previews.try_lock().is_err(), "Start released the preview lock before submission ended");
                     assert!(
                         tokio::time::timeout(Duration::from_millis(100), recovery.as_mut()).await.is_err(),
                         "Recovery ran before submission ended",
                     );
-                    assert!(get_quick_run(&settings, "tmp").unwrap().is_some());
 
                     release_submission.send(()).unwrap();
                     assert_eq!(
@@ -1686,16 +1949,24 @@ mod batch_tests {
                 }
                 assert!(cache.get_jobs().await.is_empty());
                 assert!(recovery.await.is_err());
-                assert!(get_quick_run(&settings, "tmp").unwrap().is_some());
-                recover_quick_run_preview(app.clone(), "tmp".into(), preview()).await.unwrap();
-                assert!(get_quick_run(&settings, "tmp").unwrap().is_none());
+                assert!(previews.lock().await.active.contains_key("preview-exec"));
+                recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap();
+                assert!(!previews.lock().await.active.contains_key("preview-exec"));
                 // A delayed start cannot use the record after recovery has released the lock.
                 assert_eq!(
-                    start_quick_run(app.clone(), "tmp".into(), Some(resync()), Some(preview()))
+                    start_quick_run(app.clone(), temporary.clone(), Some(resync()), Some(preview()), None)
                         .await.unwrap_err(),
-                    crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => "tmp"),
+                    crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => temporary),
                 );
-                server.await.unwrap();
+                let listener = server.await.unwrap();
+                // The first recovery's reply was lost. Only the owning preview can use its confirmation.
+                recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap();
+                assert!(recover_quick_run_preview(app.clone(), permanent.clone(), preview()).await.is_err());
+                let wrong_backend = QuickRunPreview { backend_name: "Local".into(), ..preview() };
+                assert!(recover_quick_run_preview(app.clone(), temporary, wrong_backend).await.is_err());
+                assert!(create(input, Some(preview())).await.is_err());
+                assert!(get_quick_run(&settings, &permanent).unwrap().is_some());
+                assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
             }).await.unwrap();
         }
     }
@@ -1803,10 +2074,16 @@ mod batch_tests {
                     .contains(error)
             );
             assert!(
-                start_quick_run(runner.app.clone(), "bisync".into(), Some(request), None)
-                    .await
-                    .unwrap_err()
-                    .contains(error)
+                start_quick_run(
+                    runner.app.clone(),
+                    "bisync".into(),
+                    Some(request),
+                    None,
+                    None
+                )
+                .await
+                .unwrap_err()
+                .contains(error)
             );
         }
         for source in [Origin::Automation, Origin::Startup, Origin::Workflow] {
@@ -1857,10 +2134,16 @@ mod batch_tests {
         );
         for id in ["mount", "serve"] {
             assert!(
-                start_quick_run(runner.app.clone(), id.into(), Some(request.clone()), None)
-                    .await
-                    .unwrap_err()
-                    .contains("invalidFlags")
+                start_quick_run(
+                    runner.app.clone(),
+                    id.into(),
+                    Some(request.clone()),
+                    None,
+                    None
+                )
+                .await
+                .unwrap_err()
+                .contains("invalidFlags")
             );
         }
         let qr = crate::services::automation::runtime::quick_run(&runner.app, "bisync").unwrap();
@@ -1873,7 +2156,8 @@ mod batch_tests {
                 qr,
                 Some(workflow),
                 None,
-                Some(request)
+                Some(request),
+                false,
             )
             .await
             .unwrap_err()
@@ -2032,11 +2316,23 @@ mod batch_tests {
             );
             let requests = runner.requests().await;
             let body = &requests[1].1["inputs"][0];
-            assert_eq!(body["resync"], mode.map_or(Value::Null, |_| json!(true)));
-            assert_eq!(
-                body["resyncMode"],
-                mode.map_or(Value::Null, |mode| json!(mode))
-            );
+            if let Some(mode) = mode {
+                assert_eq!(body["resync"], true);
+                assert_eq!(body["resyncMode"], json!(mode));
+            } else {
+                for key in ["resync", "resyncMode"] {
+                    assert!(body.get(key).is_none(), "{key} found in {body}");
+                }
+                for key in body.as_object().unwrap().keys() {
+                    let normalized = crate::utils::json_helpers::normalize_option_key(key);
+                    assert!(
+                        !["resync", "resyncMode", "resync_mode"]
+                            .iter()
+                            .any(|resync| normalized.eq_ignore_ascii_case(resync)),
+                        "{key} found in {body}"
+                    );
+                }
+            }
             assert_eq!(body["path1"], "drive:folder");
             assert_eq!(body["path2"], "/target");
             assert_eq!(body["workdir"], "/work");
@@ -2123,7 +2419,7 @@ mod batch_tests {
                     dry_run: false,
                     mode: Some(BisyncResyncMode::Path1),
                 });
-                start_quick_run(runner.app.clone(), "daily".into(), resync, None)
+                start_quick_run(runner.app.clone(), "daily".into(), resync, None, None)
                     .await
                     .map(|_| ())
             } else {

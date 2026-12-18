@@ -1,18 +1,19 @@
 //! Tauri commands for the Flow workspace Quick Run feature.
 use crate::context::AppHandle;
+use crate::rclone::backend::BackendManager;
 use crate::rclone::backend::routing_transport::RoutingTransport;
-use crate::rclone::backend::transport::RcloneTransport;
-use crate::rclone::backend::{BackendError, BackendManager};
-use crate::rclone::endpoints::job;
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::json;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use crate::{
     rclone::commands::{
         common::parse_common_config,
-        job::{JobMetadata, stop_job_on_backend, stop_rclone_job_group},
+        job::{
+            JobMetadata, stop_job_on_backend, stop_matching_rclone_jobs, stop_rclone_job_group,
+            wait_for_job_to_finish,
+        },
         job_chain::ChainMode,
         mount::{MountParams, mount_remote},
         serve::{ServeParams, start_serve},
@@ -55,15 +56,34 @@ pub async fn create_quick_run(
     quick_run: QuickRunInput,
     backend_name: Option<String>,
     report_automation_error: Option<bool>,
+    preview: Option<QuickRunPreview>,
 ) -> Result<QuickRunSaveResult, String> {
     info!("Creating quick run: {}", quick_run.name);
     let backend_manager = app.state::<BackendManager>();
+    let record = new_record(quick_run);
+    if let Some(preview) = preview {
+        backend_manager
+            .get_active_checked(Some(&preview.backend_name))
+            .await?;
+        let previews = backend_manager.preview_runs_for(&preview.backend_name);
+        let mut previews = previews.lock().await;
+        if previews.active.contains_key(&preview.execute_id)
+            || previews.recovered.contains_key(&preview.execute_id)
+        {
+            return Err(invalid_option("preview"));
+        }
+        previews.active.insert(preview.execute_id, record.clone());
+        return Ok(QuickRunSaveResult {
+            quick_run: record,
+            automation_error: None,
+        });
+    }
+
     let _selection = backend_manager.switch_lock.lock().await;
     backend_manager
         .get_active_checked(backend_name.as_deref())
         .await?;
     let manager = app.state::<AppSettingsManager>();
-    let record = new_record(quick_run);
     save_quick_run(&manager, &record)?;
     let automation = quick_run_changed(&app, &record.id).await;
     let automation_error = if report_automation_error == Some(true) {
@@ -136,14 +156,24 @@ pub async fn delete_quick_run(
     app: AppHandle,
     quick_run_id: String,
     backend_name: Option<String>,
+    preview: Option<QuickRunPreview>,
 ) -> Result<Option<String>, String> {
     info!("Deleting quick run: {quick_run_id}");
     let backend_manager = app.state::<BackendManager>();
+    let manager = app.state::<AppSettingsManager>();
+    if let Some(preview) = preview {
+        let previews = backend_manager.preview_runs_for(&preview.backend_name);
+        let mut previews = previews.lock().await;
+        if previews.active.contains_key(&preview.execute_id) {
+            require_preview(&previews.active, &quick_run_id, &preview.execute_id)?;
+            previews.active.remove(&preview.execute_id);
+        }
+        return Ok(None);
+    }
     let _selection = backend_manager.switch_lock.lock().await;
     backend_manager
         .get_active_checked(backend_name.as_deref())
         .await?;
-    let manager = app.state::<AppSettingsManager>();
     delete_quick_run_by_id(&manager, &quick_run_id)?;
     let automation = quick_run_changed(&app, &quick_run_id).await;
     if backend_name.is_some() {
@@ -159,28 +189,35 @@ pub async fn start_quick_run(
     quick_run_id: String,
     resync: Option<BisyncResyncOptions>,
     preview: Option<QuickRunPreview>,
+    execute_id: Option<String>,
 ) -> Result<OperationExecutionResult, String> {
     if let Some(preview) = preview {
-        if resync
-            .as_ref()
-            .is_some_and(|request| request.backend_name != preview.backend_name)
+        if execute_id.is_some()
+            || resync
+                .as_ref()
+                .is_some_and(|request| request.backend_name != preview.backend_name)
         {
             return Err(invalid_option("resync"));
         }
         // Keep an in-flight start ordered with recovery even if the invoke caller disconnects.
         return crate::utils::spawn(async move {
             let manager = app.state::<BackendManager>();
-            let preview_lock = manager.preview_lock_for(&preview.backend_name);
-            let _preview = preview_lock.lock().await;
-            let (backend, qr) = {
-                let _selection = manager.switch_lock.lock().await;
-                let backend = manager
-                    .get_active_checked(Some(&preview.backend_name))
-                    .await?;
-                let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
-                (backend, qr)
-            };
-            start_quick_run_snapshot(app, backend, qr, None, Some(preview.execute_id), resync).await
+            let previews = manager.preview_runs_for(&preview.backend_name);
+            let previews = previews.lock().await;
+            let qr = require_preview(&previews.active, &quick_run_id, &preview.execute_id)?.clone();
+            let backend = manager
+                .get_active_checked(Some(&preview.backend_name))
+                .await?;
+            start_quick_run_snapshot(
+                app,
+                backend,
+                qr,
+                None,
+                Some(preview.execute_id),
+                resync,
+                true,
+            )
+            .await
         })
         .await
         .map_err(|_| crate::localized_error!("backendErrors.job.startUnconfirmed"))?;
@@ -195,7 +232,11 @@ pub async fn start_quick_run(
             let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
             (backend, qr)
         };
-        return start_quick_run_snapshot(app, backend, qr, None, None, Some(resync)).await;
+        return start_quick_run_snapshot(app, backend, qr, None, execute_id, Some(resync), false)
+            .await;
+    }
+    if execute_id.is_some() {
+        return Err(invalid_option("executeId"));
     }
     let backend = manager.get_active().await;
     start_quick_run_on_backend(app, backend, quick_run_id, None).await
@@ -208,7 +249,7 @@ pub(crate) async fn start_quick_run_on_backend(
     execute_id: Option<String>,
 ) -> Result<OperationExecutionResult, String> {
     let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
-    start_quick_run_snapshot(app, backend, qr, None, execute_id, None).await
+    start_quick_run_snapshot(app, backend, qr, None, execute_id, None, false).await
 }
 
 pub(crate) async fn start_quick_run_snapshot(
@@ -218,9 +259,18 @@ pub(crate) async fn start_quick_run_snapshot(
     workflow_run: Option<WorkflowRun>,
     execute_id: Option<String>,
     resync: Option<BisyncResyncOptions>,
+    preview: bool,
 ) -> Result<OperationExecutionResult, String> {
     if resync.is_some() && (qr.operation_type != OperationType::Bisync || workflow_run.is_some()) {
         return Err(invalid_option("resync"));
+    }
+    if preview
+        && matches!(
+            qr.operation_type,
+            OperationType::Mount | OperationType::Serve
+        )
+    {
+        return Err(invalid_option("preview"));
     }
     info!("Starting quick run: {}", qr.id);
     let starter = Starter::quick_run(qr.id.clone(), qr.name.clone(), workflow_run);
@@ -284,6 +334,9 @@ pub(crate) async fn start_quick_run_snapshot(
         common.backend_options.as_ref(),
         qr.operation_type,
     );
+    if preview && !dry_run {
+        return Err(invalid_option("dryRun"));
+    }
     if let Some(request) = &resync {
         validate_bisync_target(request, &common, dry_run)?;
     }
@@ -448,108 +501,46 @@ pub async fn stop_quick_run(
     Ok(())
 }
 
-/// Resolves a lost preview start response against the owning rclone. The record is removed
-/// while the start lock is held, so a delayed invoke cannot launch it after recovery.
+/// Resolves a lost preview start response against the owning rclone. Under the start lock,
+/// replaces the temporary run with a confirmation so a retry can identify a completed recovery.
 pub async fn recover_quick_run_preview(
     app: AppHandle,
     quick_run_id: String,
     preview: QuickRunPreview,
 ) -> Result<Option<String>, String> {
     let manager = app.state::<BackendManager>();
-    let preview_lock = manager.preview_lock_for(&preview.backend_name);
-    let _preview = preview_lock.lock().await;
-    let backend = manager
-        .get_active_checked(Some(&preview.backend_name))
-        .await?;
-    let transport = RoutingTransport::for_backend(app.clone(), backend);
-    let lost = || crate::localized_error!("backendErrors.job.lost");
-
-    let list = transport.rpc(job::LIST, None).await.map_err(|_| lost())?;
-    let engine_id = list["executeId"].as_str().ok_or_else(lost)?;
-    let running: Vec<u64> =
-        serde_json::from_value(list["runningIds"].clone()).map_err(|_| lost())?;
-    if !running.is_empty() {
-        let inputs: Vec<_> = running
-            .iter()
-            .map(|id| json!({"_path": job::STATUS, "jobid": id}))
-            .collect();
-        let response = transport
-            .rpc(job::BATCH, Some(&json!({"inputs": inputs})))
-            .await
-            .map_err(|_| lost())?;
-        let results = response["results"]
-            .as_array()
-            .filter(|results| results.len() == running.len())
-            .ok_or_else(lost)?;
-        let mut groups = std::collections::BTreeMap::<&str, Vec<u64>>::new();
-        for (jobid, status) in running.into_iter().zip(results) {
-            if status["finished"] == true || status["error"] == "job not found" {
-                continue;
-            }
-            let group = status["group"]
-                .as_str()
-                .filter(|_| {
-                    status["finished"] == false
-                        && status["id"] == jobid
-                        && status["executeId"] == engine_id
-                })
-                .ok_or_else(lost)?;
-            if JobMetadata::from_group(group).is_some_and(|job| {
-                job.execute_id.as_deref() == Some(preview.execute_id.as_str())
-                    && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
-            }) {
-                groups.entry(group).or_default().push(jobid);
-            }
-        }
-        for (group, jobs) in groups {
-            stop_rclone_job_group(transport.as_ref(), group)
-                .await
-                .map_err(|_| lost())?;
-            for jobid in jobs {
-                wait_for_job_to_finish(transport.as_ref(), jobid, group, Duration::from_secs(30))
-                    .await?;
-            }
-        }
+    let previews = manager.preview_runs_for(&preview.backend_name);
+    let mut previews = previews.lock().await;
+    if previews.recovered.get(&preview.execute_id) == Some(&quick_run_id) {
+        return Ok(None);
     }
-    delete_quick_run(app, quick_run_id, Some(preview.backend_name)).await
+    require_preview(&previews.active, &quick_run_id, &preview.execute_id)?;
+    let backend = manager
+        .get(&preview.backend_name)
+        .await
+        .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))?;
+    let transport = RoutingTransport::for_backend(app, backend);
+    stop_matching_rclone_jobs(transport.as_ref(), "runningIds", |job| {
+        job.execute_id.as_deref() == Some(preview.execute_id.as_str())
+            && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
+    })
+    .await?;
+    previews.active.remove(&preview.execute_id);
+    previews.recovered.insert(preview.execute_id, quick_run_id);
+    Ok(None)
 }
 
-async fn wait_for_job_to_finish(
-    transport: &dyn RcloneTransport,
-    jobid: u64,
-    group: &str,
-    deadline: Duration,
-) -> Result<(), String> {
-    tokio::time::timeout(deadline, async {
-        let args = json!({"jobid": jobid});
-        loop {
-            match transport.rpc(job::STATUS, Some(&args)).await {
-                Ok(status)
-                    if status["group"]
-                        .as_str()
-                        .is_some_and(|current| current != group) =>
-                {
-                    return Ok(());
-                }
-                Ok(status) if status["group"] == group && status["finished"] == true => {
-                    return Ok(());
-                }
-                Ok(status) if status["group"] == group && status["finished"] == false => {}
-                Ok(_) => return Err(BackendError::Other("Invalid job status response".into())),
-                Err(BackendError::Rpc {
-                    status: 500,
-                    message,
-                    ..
-                }) if message.contains("job not found") => return Ok(()),
-                Err(error) => return Err(error),
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))
+fn require_preview<'a>(
+    previews: &'a HashMap<String, QuickRun>,
+    id: &str,
+    execute_id: &str,
+) -> Result<&'a QuickRun, String> {
+    previews
+        .get(execute_id)
+        .filter(|record| record.id == id)
+        .ok_or_else(
+            || crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => id),
+        )
 }
 
 // ── Persistence Helpers ──────────────────────────────────────────────────
@@ -1011,9 +1002,15 @@ mod tests {
                 "backend": {"resync": true, "fast_list": true}
             }}),
         };
-        let rejected = create_quick_run(app.clone(), input.clone(), Some("NAS".into()), Some(true))
-            .await
-            .unwrap_err();
+        let rejected = create_quick_run(
+            app.clone(),
+            input.clone(),
+            Some("NAS".into()),
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             rejected,
             crate::localized_error!("backendErrors.request.failed", "error" => "Backend selection changed")
@@ -1027,7 +1024,7 @@ mod tests {
             config: json!({"rclone": {"srcFs": "/folder", "dstFs": "drive:folder"}}),
             ..input.clone()
         };
-        let copy_error = create_quick_run(app.clone(), copy, Some("Local".into()), None)
+        let copy_error = create_quick_run(app.clone(), copy, Some("Local".into()), None, None)
             .await
             .unwrap_err();
         let copies = get_all_quick_runs(&manager).unwrap();
@@ -1035,10 +1032,15 @@ mod tests {
         assert_eq!(copies[0].operation_type, OperationType::Copy);
         delete_quick_run_by_id(&manager, &copies[0].id).unwrap();
 
-        let created =
-            create_quick_run(app.clone(), input.clone(), Some("Local".into()), Some(true))
-                .await
-                .unwrap();
+        let created = create_quick_run(
+            app.clone(),
+            input.clone(),
+            Some("Local".into()),
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
         let response = serde_json::to_value(&created).unwrap();
         assert_eq!(response["automationError"], copy_error);
         assert_eq!(response["id"], created.quick_run.id);

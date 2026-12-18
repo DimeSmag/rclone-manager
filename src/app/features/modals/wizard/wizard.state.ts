@@ -27,7 +27,12 @@ import {
   WizardPreviewError,
   WizardService,
 } from 'src/app/services/flow/wizard.service';
-import { ModalService, WizardModalOptions, WizardResume } from 'src/app/services/ui/modal.service';
+import {
+  ChildWindowRef,
+  ModalService,
+  WizardModalOptions,
+  WizardResume,
+} from 'src/app/services/ui/modal.service';
 import { BackendTranslationService } from 'src/app/services/i18n/backend-translation.service';
 import { NotificationService } from 'src/app/services/ui/notification.service';
 import {
@@ -123,6 +128,10 @@ export class WizardState {
   });
   private readonly service = inject(WizardService);
   private readonly backend = inject(BackendService);
+  private readonly whereBackend = signal(this.backend.activeBackend());
+  private readonly reselectBisyncTarget = signal(false);
+  private readonly checkingPaths = signal(false);
+  private validateNewBisyncTarget = false;
   private readonly remoteFacade = inject(RemoteFacadeService);
   private readonly navigation = inject(NavigationDispatcherService);
   private readonly quickRunService = inject(QuickRunService);
@@ -354,7 +363,14 @@ export class WizardState {
   readonly localFolderName = computed(() => baseName(this.localPath()));
   readonly whereValid = computed(() => {
     const p = this.plan();
-    if (!p) return false;
+    if (!p || this.checkingPaths()) return false;
+    if (
+      p.firstRunResync &&
+      (this.reselectBisyncTarget() ||
+        this.whereBackend() !== this.backend.activeBackend() ||
+        !this.remotes().some(remote => remote.name === this.remoteName()))
+    )
+      return false;
     if (this.showsLocal() && !this.localPath().trim()) return false;
     if (p.needsSecondRemote && !this.targetRemote()) return false;
     if (this.sharesLogin()) {
@@ -524,11 +540,18 @@ export class WizardState {
   readonly initialResyncMode = signal<BisyncResyncMode>('path1');
   readonly reviewBackend = signal(this.backend.activeBackend());
   readonly reviewTargetChanged = computed(
-    () => this.reviewBackend() !== this.backend.activeBackend()
+    () =>
+      this.reviewBackend() !== this.backend.activeBackend() ||
+      (!!this.plan()?.firstRunResync && this.reselectBisyncTarget())
   );
   private previewAbort?: AbortController;
   private previewTask?: Promise<void>;
+  private closing = false;
   private closed = false;
+  private readonly closeStandalone =
+    this.dialogRef instanceof ChildWindowRef
+      ? this.dialogRef.close.bind(this.dialogRef)
+      : undefined;
   readonly preview = signal<PreviewState>({ state: 'idle' });
   readonly previewBlocksStart = computed(() => {
     const state = this.preview();
@@ -626,12 +649,32 @@ export class WizardState {
   readonly flowDirection = computed(() => FLOW_DIRECTION[this.plan()?.flow ?? 'browse']);
 
   constructor() {
+    if (this.closeStandalone) this.dialogRef.close = (): void => void this.close();
     effect(() => {
       this.depth();
       untracked(() => this.syncLayers());
     });
     effect(() => {
-      if (this.step() === 'review' && (this.reviewTargetChanged() || this.settingsOpen())) {
+      const step = this.step();
+      const backend = this.backend.activeBackend();
+      if (
+        (step === 'where' || step === 'when' || step === 'review') &&
+        this.plan()?.firstRunResync &&
+        backend !== this.whereBackend()
+      ) {
+        this.initialResyncMode.set('path1');
+        this.reselectBisyncTarget.set(true);
+      }
+      if (
+        step === 'where' &&
+        this.plan()?.firstRunResync &&
+        this.reselectBisyncTarget() &&
+        !this.isLoading() &&
+        !this.loadFailed()
+      ) {
+        untracked(() => void this.reloadBisyncTarget(backend));
+      }
+      if (step === 'review' && (this.reviewTargetChanged() || this.settingsOpen())) {
         untracked(() => void this.cancelPreview());
       }
     });
@@ -673,10 +716,17 @@ export class WizardState {
   }
 
   async load(): Promise<void> {
+    if (this.step() === 'where' && this.reselectBisyncTarget()) {
+      await this.reloadBisyncTarget(this.backend.activeBackend());
+      return;
+    }
     this.isLoading.set(true);
     this.loadFailed.set(false);
+    const backend = this.backend.activeBackend();
     try {
       const env = await this.service.loadEnvironment();
+      this.whereBackend.set(backend);
+      this.reselectBisyncTarget.set(false);
       this.env.set(env);
       const resume = this.data?.resume;
       const wanted = resume?.remoteName ?? this.data?.remoteName;
@@ -745,9 +795,11 @@ export class WizardState {
     this.remoteName.set(name);
     this.cloud.set({});
     if (!name) return;
+    const backend = this.backend.activeBackend();
     void (async (): Promise<void> => {
       const usage = await this.service.cloudUsage(name);
-      if (this.remoteName() === name) this.cloud.set(usage);
+      if (this.remoteName() === name && this.backend.activeBackend() === backend)
+        this.cloud.set(usage);
     })();
   }
 
@@ -859,6 +911,29 @@ export class WizardState {
     });
   }
 
+  private async reloadBisyncTarget(backend: string): Promise<void> {
+    this.isLoading.set(true);
+    this.loadFailed.set(false);
+    this.whereToken++;
+    this.homeFolders.set(null);
+    this.selectRemote('');
+    try {
+      const env = await this.service.loadEnvironment();
+      if (backend !== this.backend.activeBackend() || this.closed) return;
+      this.whereBackend.set(backend);
+      this.env.set(env);
+      this.selectRemote(env.remotes[0]?.name ?? '');
+      this.validateNewBisyncTarget = true;
+      this.reselectBisyncTarget.set(false);
+      await this.enterWhere();
+    } catch (error) {
+      this.loadFailed.set(true);
+      this.notifications.showError(error);
+    } finally {
+      this.isLoading.set(false);
+    }
+  }
+
   private async enterWhere(): Promise<void> {
     const p = this.plan();
     if (!p) return;
@@ -900,10 +975,12 @@ export class WizardState {
 
     const home = this.env()?.home;
     if (this.localIsSource() && home && this.homeFolders() === null) {
-      void this.service.localFolders(home).then(list => this.homeFolders.set(list));
+      void this.service.localFolders(home).then(list => {
+        if (token === this.whereToken) this.homeFolders.set(list);
+      });
     }
 
-    if (this.showsLocal() && !this.localIsSource()) {
+    if (remote && this.showsLocal() && !this.localIsSource()) {
       const kind = p.flow === 'stream' ? 'mount' : 'bisync';
       const suggested = await this.service.defaultLocalPath(remote, kind);
       if (token === this.whereToken && suggested && !this.localPath()) this.setLocalPath(suggested);
@@ -1009,14 +1086,51 @@ export class WizardState {
   // ── Review ───────────────────────────────────────────────────────────────
 
   /** From the folders to the schedule, or straight to the review when nothing can be scheduled. */
-  afterWhere(): void {
+  async afterWhere(): Promise<void> {
     if (!this.whereValid()) return;
+    const backend = this.backend.activeBackend();
+    if (this.plan()?.firstRunResync && this.validateNewBisyncTarget) {
+      const remote = this.remoteName();
+      const localPath = this.localPath();
+      const remotePath = this.remotePath();
+      this.checkingPaths.set(true);
+      try {
+        const valid = await this.service.verifyBisyncPaths(remote, localPath, remotePath);
+        if (
+          backend !== this.backend.activeBackend() ||
+          this.step() !== 'where' ||
+          remote !== this.remoteName() ||
+          localPath !== this.localPath() ||
+          remotePath !== this.remotePath() ||
+          this.closing ||
+          this.closed
+        )
+          return;
+        if (!valid) {
+          this.notifications.showError(
+            this.translate.instant('remoteConfig.pathStatus.notDirectory')
+          );
+          return;
+        }
+      } catch (error) {
+        this.notifications.showError(error);
+        return;
+      } finally {
+        this.checkingPaths.set(false);
+      }
+      this.validateNewBisyncTarget = false;
+    }
     void this.cancelPreview();
-    this.reviewBackend.set(this.backend.activeBackend());
+    this.reviewBackend.set(backend);
     this.step.set(this.hasWhen() ? 'when' : 'review');
   }
 
   toReview(): void {
+    if (this.plan()?.firstRunResync && (!this.whereValid() || this.validateNewBisyncTarget)) {
+      this.initialResyncMode.set('path1');
+      this.step.set('where');
+      return;
+    }
     if (!this.scheduleValid()) return;
     void this.cancelPreview();
     this.reviewBackend.set(this.backend.activeBackend());
@@ -1154,7 +1268,13 @@ export class WizardState {
   }
 
   async runPreview(): Promise<void> {
-    if (this.step() !== 'review' || this.previewBlocksStart() || this.reviewTargetChanged()) return;
+    if (
+      this.closing ||
+      this.step() !== 'review' ||
+      this.previewBlocksStart() ||
+      this.reviewTargetChanged()
+    )
+      return;
     const input = this.buildInput();
     if (!input) return;
     const controller = new AbortController();
@@ -1200,12 +1320,14 @@ export class WizardState {
     const state = this.preview();
     if (state.state !== 'failed' || !state.error?.recover) return;
     this.preview.set({ state: 'cancelling' });
-    try {
-      await state.error.recover();
-      this.preview.set({ state: 'idle' });
-    } catch (error) {
-      this.preview.set(this.previewFailure(error));
-    }
+    this.previewTask = state.error
+      .recover()
+      .then(() => this.preview.set({ state: 'idle' }))
+      .catch(error => this.preview.set(this.previewFailure(error)))
+      .finally(() => {
+        this.previewTask = undefined;
+      });
+    await this.previewTask;
   }
 
   acknowledgePreviewFailure(): void {
@@ -1218,14 +1340,20 @@ export class WizardState {
   private previewFailure(error: unknown): PreviewState {
     console.error('[Wizard] The dry run failed:', error);
     if (!(error instanceof WizardPreviewError)) return { state: 'failed' };
-    if (this.closed || this.step() !== 'review' || this.settingsOpen()) {
+    if (this.closing || this.closed || this.step() !== 'review' || this.settingsOpen()) {
       this.notifications.showError(this.translate.instant(error.message));
     }
     return { state: 'failed', error };
   }
 
   async apply(): Promise<void> {
-    if (this.step() !== 'review' || this.previewBlocksStart() || this.reviewTargetChanged()) return;
+    if (
+      this.closing ||
+      this.step() !== 'review' ||
+      this.previewBlocksStart() ||
+      this.reviewTargetChanged()
+    )
+      return;
     const p = this.plan();
     const input = this.buildInput();
     if (!p || !input) return;
@@ -1428,9 +1556,16 @@ export class WizardState {
     this.service.installMountPlugin();
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    if (this.closing || this.closed) return;
+    this.closing = true;
+    if (this.previewAbort) await this.cancelPreview();
+    else if (this.previewTask) await this.previewTask;
+    if (this.previewBlocksStart()) await this.recoverPreview();
+    this.closing = false;
+    if (this.previewBlocksStart()) return;
     this.closed = true;
-    this.previewAbort?.abort();
-    this.dialogRef.close();
+    if (this.closeStandalone) this.closeStandalone();
+    else this.dialogRef.close();
   }
 }

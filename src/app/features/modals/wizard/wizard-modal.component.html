@@ -1,5 +1,5 @@
 @let s = state;
-<header data-tauri-drag-region>
+<header data-tauri-drag-region appEscapeClose [escapeCloseHandler]="closeOnEscape">
   @if (!s.isLoading() && !s.loadFailed() && s.remotes().length && s.step() !== 'working') {
     <button
       type="button"

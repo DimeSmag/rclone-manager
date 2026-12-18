@@ -97,6 +97,8 @@ export interface WizardEnvironment {
 /** What the wizard learns from starting what it saved. */
 export interface WizardExecution {
   readonly executeId?: string;
+  readonly jobId?: number;
+  readonly startUnconfirmed?: boolean;
   readonly serveAddr?: string;
   readonly mountPoint?: string;
 }
@@ -248,6 +250,20 @@ export class WizardService extends TauriBaseService {
     return undefined;
   }
 
+  /** A new target can include folders that will be created at setup time. */
+  async verifyBisyncPaths(
+    remoteName: string,
+    localPath: string,
+    remotePath: string
+  ): Promise<boolean> {
+    const { root, relative } = this.paths.splitLocalForStat(localPath);
+    const entries = await Promise.all([
+      this.fileOps.getStat(root, relative, NAMES_ONLY, ORIGIN),
+      this.fileOps.getStat(`${remoteName}:`, remotePath.replace(/^\/+/, ''), NAMES_ONLY, ORIGIN),
+    ]);
+    return entries.every(({ item }) => item === null || item?.IsDir === true);
+  }
+
   /** Total bytes under an rclone path, local or remote; undefined when it cannot be measured. */
   async folderSize(fs: string): Promise<number | undefined> {
     try {
@@ -366,25 +382,23 @@ export class WizardService extends TauriBaseService {
     if (input.operationType === 'bisync' && (!resync || resync.backendName !== backendName)) {
       throw new Error('backendErrors.operations.bisyncTargetChanged');
     }
+    const preview = { backendName, executeId: generatePrefixedId('preview') };
     const saved = await this.quickRuns.save(
       { ...asDryRun(input), name: previewName },
       backendName,
-      true
+      true,
+      preview
     );
     if (!saved) return null;
     let cleanupPending = true;
     const removePreview = async (): Promise<void> => {
       if (!cleanupPending) return;
-      if (
-        backendName !== this.backend.activeBackend() ||
-        !(await this.quickRuns.remove(saved.id, backendName))
-      ) {
+      if (!(await this.quickRuns.remove(saved.id, backendName, preview))) {
         throw new WizardPreviewError('modals.bisyncResync.previewCleanupFailed', removePreview);
       }
       cleanupPending = false;
     };
     let awaitingStop = false;
-    const preview = { backendName, executeId: generatePrefixedId('preview') };
     const recover = async (): Promise<void> => {
       if (!(await this.quickRuns.recoverPreview(saved.id, preview))) {
         throw new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover, true);
@@ -524,7 +538,12 @@ export class WizardService extends TauriBaseService {
 
     if (!firstRunResync) return result;
     const executeId = result.execution?.executeId;
-    const job = executeId ? await this.waitForJob(executeId).catch(() => undefined) : undefined;
+    const job =
+      executeId && !result.execution?.startUnconfirmed
+        ? await this.waitForJob(executeId, undefined, backendName, result.execution?.jobId).catch(
+            () => undefined
+          )
+        : undefined;
     return { ...result, firstRunDone: job?.status === JOB_STATUS.Completed };
   }
 
@@ -544,10 +563,14 @@ export class WizardService extends TauriBaseService {
         ? { destination: 'quick_run', backendName, name: quickRun.name, quickRun, execution: null }
         : null;
     }
+    const executeId = resync ? generatePrefixedId('wizard-resync') : undefined;
     const execution = resync
-      ? await this.quickRuns.start(quickRun.id, resync).catch(() => null)
+      ? await this.quickRuns
+          .start(quickRun.id, resync, undefined, executeId)
+          .catch(() => ({ executeId, startUnconfirmed: true }))
       : await this.quickRuns.start(quickRun.id);
-    if (execution?.executeId) onStarted?.(execution.executeId);
+    if (execution?.executeId && !('startUnconfirmed' in execution))
+      onStarted?.(execution.executeId);
     return { destination: 'quick_run', backendName, name: quickRun.name, quickRun, execution };
   }
 
@@ -599,6 +622,7 @@ export class WizardService extends TauriBaseService {
       const started = await this.serves.startServeProfile(remoteName, profile.name, backendName);
       execution = { serveAddr: started.addr };
     } else {
+      const executeId = resync ? generatePrefixedId('wizard-resync') : undefined;
       try {
         const jobId = await this.jobs.startProfileBatch(
           BATCH_OP_LABELS[operationType as SyncOperationType],
@@ -607,15 +631,20 @@ export class WizardService extends TauriBaseService {
             profileName: profile.name,
             source: 'dashboard',
             backendName,
-            ...(resync ? { resync } : {}),
+            ...(resync ? { resync, executeId } : {}),
           }
         );
-        const job = await this.waitForProfileJob(jobId, backendName, remoteName, profile.name);
-        execution = { executeId: job?.execute_id };
-        if (job) onStarted?.(job.execute_id);
+        if (executeId) {
+          execution = { executeId, jobId };
+          onStarted?.(executeId);
+        } else {
+          const job = await this.waitForProfileJob(jobId, backendName, remoteName, profile.name);
+          execution = { executeId: job?.execute_id };
+          if (job) onStarted?.(job.execute_id);
+        }
       } catch (error) {
         if (!resync) throw error;
-        execution = {};
+        execution = this.isUnconfirmedStart(error) ? { executeId, startUnconfirmed: true } : {};
       }
     }
     return { destination: 'profile', backendName, name: profile.name, execution };
@@ -634,8 +663,21 @@ export class WizardService extends TauriBaseService {
     if (backendName !== this.backend.activeBackend()) {
       throw new Error('backendErrors.operations.bisyncTargetChanged');
     }
+    const resyncExecution = operationType === 'bisync' ? result.execution?.executeId : undefined;
+    if (resyncExecution) {
+      await this.invokeCommand('stop_resync_execution', {
+        backendName,
+        executeId: resyncExecution,
+        remoteName,
+        starter: quickRun
+          ? { kind: 'quick_run', id: quickRun.id, name: result.name }
+          : { kind: 'profile', name: result.name },
+        startConfirmed: !result.execution?.startUnconfirmed,
+      });
+    }
     if (quickRun) {
-      await this.quickRuns.stop(quickRun.id, { backendName });
+      if (!resyncExecution)
+        await this.quickRuns.stop(quickRun.id, { backendName, throwOnError: true });
       if (!(await this.quickRuns.remove(quickRun.id, backendName))) {
         throw new Error('The Quick Run could not be removed');
       }
@@ -647,7 +689,9 @@ export class WizardService extends TauriBaseService {
     for (const serve of this.serves.getServesForRemoteProfile(remoteName, result.name)) {
       await this.serves.stopServe(serve.id, remoteName, backendName);
     }
-    if (result.execution?.executeId) await this.cancel(result.execution.executeId, backendName);
+    if (!resyncExecution && result.execution?.executeId) {
+      await this.cancel(result.execution.executeId, backendName);
+    }
     const configKey = REMOTE_CONFIG_KEYS[operationType];
     const settings = await this.remoteSettings(remoteName, backendName);
     const profiles = { ...(settings[configKey] as Record<string, unknown> | undefined) };
@@ -744,10 +788,22 @@ export class WizardService extends TauriBaseService {
   /**
    * Waits for a terminal status in the job list. Losing the job or its updates rejects the wait.
    */
-  private waitForJob(executeId: string, signal?: AbortSignal): Promise<JobInfo> {
+  private waitForJob(
+    executeId: string,
+    signal?: AbortSignal,
+    backendName?: string,
+    jobId?: number
+  ): Promise<JobInfo> {
     return firstValueFrom(
       toObservable(this.jobs.jobs, { injector: this.injector }).pipe(
-        map(list => list.find(job => job.execute_id === executeId)),
+        map(list =>
+          list.find(
+            job =>
+              job.execute_id === executeId &&
+              (backendName === undefined || job.backend_name === backendName) &&
+              (jobId === undefined || job.jobid === jobId)
+          )
+        ),
         skipWhile(job => !job),
         distinctUntilChanged(),
         timeout(JOB_OBSERVATION_TIMEOUT_MS),

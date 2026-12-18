@@ -1,5 +1,7 @@
 //! Types and data structures for the Flow workspace Quick Run feature.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -148,11 +150,18 @@ pub struct QuickRunInput {
 }
 
 /// Identifies a wizard preview before rclone has returned a job ID.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickRunPreview {
     pub backend_name: String,
     pub execute_id: String,
+}
+
+/// Temporary runs and recovery confirmations for one backend, keyed by execution ID.
+#[derive(Debug, Default)]
+pub(crate) struct QuickRunPreviews {
+    pub(crate) active: HashMap<String, QuickRun>,
+    pub(crate) recovered: HashMap<String, String>,
 }
 
 #[cfg(test)]

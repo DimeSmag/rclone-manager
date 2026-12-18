@@ -167,7 +167,7 @@ pub struct ProfileParams {
     pub no_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_targets: Option<Vec<(String, String)>>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing)]
     pub execute_id: Option<String>,
 }
 

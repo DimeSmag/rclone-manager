@@ -84,6 +84,7 @@ describe('WizardService', () => {
   const activeBackend = signal('Local');
   const getDiskUsage = vi.fn();
   const getRemotePaths = vi.fn();
+  const getStat = vi.fn();
   const getAllRemoteConfigs = vi.fn();
   const getLocalDrives = vi.fn();
   const createDirs = vi.fn();
@@ -118,10 +119,12 @@ describe('WizardService', () => {
     }
     startProfileBatch.mockResolvedValue(7);
     recoverPreview.mockReset().mockResolvedValue(true);
+    invoke.mockReset();
     getRemoteSettings.mockReset().mockResolvedValue({});
     remoteSettings.mockReset().mockReturnValue({});
     getDiskUsage.mockRejectedValue(new Error('about unavailable'));
     getRemotePaths.mockReset();
+    getStat.mockReset();
     getAllRemoteConfigs.mockReset().mockResolvedValue({ drive: { type: 'drive' }, box: {} });
     getLocalDrives.mockReset().mockResolvedValue([
       { name: '/', label: 'nautilus.titles.fileSystem' },
@@ -169,7 +172,7 @@ describe('WizardService', () => {
         { provide: RemoteDiskUsageService, useValue: { load: vi.fn() } },
         {
           provide: RemoteFileOperationsService,
-          useValue: { getRemotePaths, getSize: vi.fn(), getDiskUsage },
+          useValue: { getRemotePaths, getSize: vi.fn(), getDiskUsage, getStat },
         },
         { provide: RemotePresetsService, useValue: { resolvePresets: vi.fn(() => ({})) } },
         { provide: SystemInfoService, useValue: { getLocalDiskUsage, getLocalAddresses } },
@@ -340,6 +343,20 @@ describe('WizardService', () => {
     expect(await service.localFolders('/home/me')).toEqual([]);
   });
 
+  it('verifies both replacement bisync paths and allows missing folders', async () => {
+    getStat.mockResolvedValueOnce({ item: { IsDir: true } }).mockResolvedValueOnce({ item: null });
+    await expect(service.verifyBisyncPaths('drive', '/local', '/cloud')).resolves.toBe(true);
+    expect(getStat).toHaveBeenCalledTimes(2);
+    expect(getStat).toHaveBeenLastCalledWith('drive:', 'cloud', expect.anything(), 'quickrun');
+
+    getStat.mockResolvedValue({ item: { IsDir: false } });
+    await expect(service.verifyBisyncPaths('drive', '/local', '/cloud')).resolves.toBe(false);
+    getStat.mockRejectedValueOnce(new Error('cloud unavailable'));
+    await expect(service.verifyBisyncPaths('drive', '/local', '/cloud')).rejects.toThrow(
+      'cloud unavailable'
+    );
+  });
+
   describe('preview', () => {
     const previewJob = {
       backendName: 'Local',
@@ -373,7 +390,8 @@ describe('WizardService', () => {
           },
         }),
         'Local',
-        true
+        true,
+        preview
       );
       expect(onStarted).toHaveBeenCalledWith('exec-1');
       expect(getJobReport).toHaveBeenCalledWith(7);
@@ -383,7 +401,7 @@ describe('WizardService', () => {
         ['delete', ['gone.txt']],
         ['add', ['new.txt']],
       ]);
-      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local', preview);
     });
 
     it('reports a temporary Quick Run that could not be removed', async () => {
@@ -395,7 +413,7 @@ describe('WizardService', () => {
       await expect(service.preview(input(), 'p')).rejects.toThrow(
         'modals.bisyncResync.previewCleanupFailed'
       );
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', preview);
     });
 
     it('skips starting a preview cancelled before the temporary Quick Run is saved', async () => {
@@ -408,7 +426,7 @@ describe('WizardService', () => {
 
       await expect(pending).resolves.toBeNull();
       expect(start).not.toHaveBeenCalled();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', preview);
     });
 
     it('stops and removes a preview cancelled while waiting for the job to appear', async () => {
@@ -429,7 +447,7 @@ describe('WizardService', () => {
       expect(remove).not.toHaveBeenCalled();
       finishStop(true);
       await expect(pending).resolves.toBeNull();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', preview);
     });
 
     it('cleans up when a delayed start is confirmed rejected after cancellation', async () => {
@@ -447,7 +465,7 @@ describe('WizardService', () => {
 
       await expect(pending).resolves.toBeNull();
       expect(stop).not.toHaveBeenCalled();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', preview);
     });
 
     it('keeps an unknown preview until its backend confirms recovery with an empty job cache', async () => {
@@ -539,12 +557,12 @@ describe('WizardService', () => {
           expect(recoverPreview).toHaveBeenCalledExactlyOnceWith('tmp', start.mock.calls[0][2]);
           expect(remove).not.toHaveBeenCalled();
         } else {
-          expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+          expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', preview);
         }
       }
     );
 
-    it('retries temporary-record cleanup only on the backend that saved it', async () => {
+    it('removes the preview on its original backend even after the selection changes', async () => {
       const abort = new AbortController();
       let finishSave!: (run: QuickRun) => void;
       save.mockReturnValue(new Promise(resolve => (finishSave = resolve)));
@@ -553,15 +571,9 @@ describe('WizardService', () => {
       abort.abort();
       finishSave({ ...input(), id: 'tmp' });
 
-      await expect(pending).rejects.toThrow('modals.bisyncResync.previewCleanupFailed');
+      await expect(pending).resolves.toBeNull();
       expect(start).not.toHaveBeenCalled();
-      expect(remove).not.toHaveBeenCalled();
-      const error = await pending.catch(error => error);
-      await expect(error.recover()).rejects.toThrow('modals.bisyncResync.previewCleanupFailed');
-      expect(remove).not.toHaveBeenCalled();
-      activeBackend.set('Local');
-      await error.recover();
-      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledExactlyOnceWith('tmp', 'Local', save.mock.calls[0][3]);
     });
 
     it('reads no report for an operation that keeps none and survives a missing one', async () => {
@@ -603,7 +615,7 @@ describe('WizardService', () => {
       stop.mockResolvedValue(true);
       await expect(service.preview(input(), 'p')).rejects.toThrow('denied');
       expect(stop).toHaveBeenCalledExactlyOnceWith('tmp', previewJob);
-      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local', preview);
     });
 
     it.each([
@@ -673,7 +685,7 @@ describe('WizardService', () => {
       save.mockResolvedValue({ id: 'tmp' });
       start.mockResolvedValue(null);
       expect(await service.preview(input(), 'p')).toBeNull();
-      expect(remove).toHaveBeenCalledWith('tmp', 'Local');
+      expect(remove).toHaveBeenCalledWith('tmp', 'Local', preview);
     });
   });
 
@@ -722,7 +734,12 @@ describe('WizardService', () => {
         const result = await service.apply(bisync, plan, { resync });
 
         expect(save).toHaveBeenCalledExactlyOnceWith(bisync, 'Local', true);
-        expect(start).toHaveBeenCalledExactlyOnceWith('qr-1', resync);
+        expect(start).toHaveBeenCalledExactlyOnceWith(
+          'qr-1',
+          resync,
+          undefined,
+          expect.any(String)
+        );
         expect(result).toMatchObject({ quickRun, firstRunDone: status === JOB_STATUS.Completed });
       }
     );
@@ -779,6 +796,57 @@ describe('WizardService', () => {
       expect(save).toHaveBeenCalledTimes(1);
     });
 
+    it.each(['profile', 'quick_run'] as const)(
+      'keeps the saved %s until the backend confirms that an unacknowledged Resync stopped',
+      async destination => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        save.mockResolvedValue({ ...bisync, id: 'qr-1' });
+        const lost = new Error('response lost');
+        start.mockRejectedValue(lost);
+        startProfileBatch.mockRejectedValue(lost);
+        const result = await service.apply(bisync, plan, { destination, resync });
+        const executeId =
+          destination === 'profile'
+            ? startProfileBatch.mock.calls[0][1].executeId
+            : start.mock.calls[0][3];
+        expect(executeId).toEqual(expect.any(String));
+        expect(result).toMatchObject({
+          execution: { executeId, startUnconfirmed: true },
+          firstRunDone: false,
+        });
+        if (!result) throw new Error('no saved setup');
+        expect(jobs()).toEqual([]);
+
+        invoke.mockRejectedValueOnce(new Error('stop failed'));
+        await expect(service.undo(result, 'drive', 'bisync')).rejects.toThrow('stop failed');
+        expect(remove).not.toHaveBeenCalled();
+        expect(saveRemoteSettings).toHaveBeenCalledTimes(destination === 'profile' ? 1 : 0);
+
+        invoke.mockResolvedValueOnce(undefined);
+        await service.undo(result, 'drive', 'bisync');
+        expect(invoke).toHaveBeenLastCalledWith('stop_resync_execution', {
+          backendName: 'Local',
+          executeId,
+          remoteName: 'drive',
+          starter:
+            destination === 'profile'
+              ? { kind: 'profile', name: result.name }
+              : { kind: 'quick_run', id: 'qr-1', name: result.name },
+          startConfirmed: false,
+        });
+        if (destination === 'profile') {
+          expect(saveRemoteSettings).toHaveBeenLastCalledWith(
+            'drive',
+            { bisyncConfigs: {} },
+            'Local'
+          );
+        } else {
+          expect(remove).toHaveBeenCalledExactlyOnceWith('qr-1', 'Local');
+        }
+      }
+    );
+
     it('keeps the saved Quick Run when the first execution cannot be observed', async () => {
       vi.useFakeTimers();
       try {
@@ -792,7 +860,12 @@ describe('WizardService', () => {
 
         expect(await pending).toMatchObject({ quickRun: { id: 'qr-1' }, firstRunDone: false });
         expect(save).toHaveBeenCalledTimes(1);
-        expect(start).toHaveBeenCalledExactlyOnceWith('qr-1', resync);
+        expect(start).toHaveBeenCalledExactlyOnceWith(
+          'qr-1',
+          resync,
+          undefined,
+          expect.any(String)
+        );
         expect(stop).not.toHaveBeenCalled();
       } finally {
         vi.useRealTimers();
@@ -809,11 +882,17 @@ describe('WizardService', () => {
           save.mockResolvedValue({ ...bisync, id: 'qr-1' });
           start.mockResolvedValue({ executeId: 'exec-1', jobId: 7 });
           const running = job(JOB_STATUS.Running);
-          jobs.set([
-            destination === 'profile'
-              ? { ...running, starter: { kind: 'profile', name: bisync.name } }
-              : running,
-          ]);
+          startProfileBatch.mockImplementationOnce(async (_operation, { executeId }) => {
+            jobs.set([
+              {
+                ...running,
+                execute_id: executeId,
+                starter: { kind: 'profile', name: bisync.name },
+              },
+            ]);
+            return 7;
+          });
+          if (destination === 'quick_run') jobs.set([running]);
           const onStarted = vi.fn();
 
           const pending = service.apply(bisync, plan, { destination, resync, onStarted });
@@ -821,11 +900,13 @@ describe('WizardService', () => {
           TestBed.tick();
           await vi.advanceTimersByTimeAsync(31_000);
 
-          expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1');
+          const executeId =
+            destination === 'profile' ? startProfileBatch.mock.calls[0][1].executeId : 'exec-1';
+          expect(onStarted).toHaveBeenCalledExactlyOnceWith(executeId);
           expect(await pending).toMatchObject({
             destination,
             name: bisync.name,
-            execution: { executeId: 'exec-1' },
+            execution: { executeId },
             firstRunDone: false,
           });
           expect(save).toHaveBeenCalledTimes(destination === 'quick_run' ? 1 : 0);
@@ -1006,8 +1087,11 @@ describe('WizardService', () => {
       it('observes only the job started by first-time setup and saves a plain profile', async () => {
         const plan = resolvePlan('devices', {});
         if (!plan) throw new Error('no plan');
-        const existing = { ...profileJob(JOB_STATUS.Failed), jobid: 12, execute_id: 'older' };
-        jobs.set([existing, profileJob(JOB_STATUS.Completed)]);
+        startProfileBatch.mockImplementationOnce(async (_operation, { executeId }) => {
+          const current = { ...profileJob(JOB_STATUS.Completed), execute_id: executeId };
+          jobs.set([{ ...current, jobid: 12, status: JOB_STATUS.Failed }, current]);
+          return 7;
+        });
         const onStarted = vi.fn();
 
         const result = await service.apply(bisync, plan, {
@@ -1017,7 +1101,8 @@ describe('WizardService', () => {
         });
 
         expect(result?.firstRunDone).toBe(true);
-        expect(onStarted).toHaveBeenCalledExactlyOnceWith('exec-1');
+        const { executeId } = startProfileBatch.mock.calls[0][1];
+        expect(onStarted).toHaveBeenCalledExactlyOnceWith(executeId);
         expect(saveRemoteSettings).toHaveBeenCalledExactlyOnceWith(
           'drive',
           {
@@ -1032,6 +1117,7 @@ describe('WizardService', () => {
           source: 'dashboard',
           backendName: 'Local',
           resync,
+          executeId,
         });
       });
 
@@ -1057,7 +1143,7 @@ describe('WizardService', () => {
           });
           jobs.set([{ ...profileJob(JOB_STATUS.Completed), backend_name: 'NAS' }]);
           finishStart(7);
-          await vi.advanceTimersByTimeAsync(10_001);
+          await vi.advanceTimersByTimeAsync(31_000);
 
           const result = await pending;
           expect(result).toMatchObject({ backendName: 'Local', firstRunDone: false });
@@ -1318,8 +1404,16 @@ describe('WizardService', () => {
         'drive',
         'copy'
       );
-      expect(stop).toHaveBeenCalledWith('qr-1', { backendName: 'Local' });
+      expect(stop).toHaveBeenCalledWith('qr-1', { backendName: 'Local', throwOnError: true });
       expect(remove).toHaveBeenCalledWith('qr-1', 'Local');
+    });
+
+    it('preserves a Quick Run if its stop command fails', async () => {
+      stop.mockRejectedValue(new Error('stop failed'));
+      await expect(
+        service.undo({ backendName: 'Local', name: quickRun.name, quickRun }, 'drive', 'copy')
+      ).rejects.toThrow('stop failed');
+      expect(remove).not.toHaveBeenCalled();
     });
 
     it('fails when the guarded Quick Run deletion is rejected', async () => {

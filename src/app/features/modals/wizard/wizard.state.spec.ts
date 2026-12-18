@@ -1,7 +1,7 @@
 import { BackendService } from 'src/app/services/infrastructure/system/backend.service';
-import { signal } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { Observable, of } from 'rxjs';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { MatSelectHarness } from '@angular/material/select/testing';
@@ -18,11 +18,21 @@ import {
 } from 'src/app/services/flow/wizard.service';
 import { RemoteFacadeService } from 'src/app/services/facade/remote-facade.service';
 import { QuickRunService } from 'src/app/services/flow/quick-run.service';
-import { ModalService } from 'src/app/services/ui/modal.service';
+import { ChildWindowRef, ModalService } from 'src/app/services/ui/modal.service';
 import { IconService } from 'src/app/services/ui/icon.service';
 import { NotificationService } from 'src/app/services/ui/notification.service';
 import { NavigationHistoryService } from 'src/app/services/ui/navigation-history.service';
 import { WizardReviewStepComponent } from './steps/review-step.component';
+import { WizardModalComponent } from './wizard-modal.component';
+
+@Component({ template: '' })
+class CoverDialog {}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => (resolve = done));
+  return { promise, resolve };
+}
 
 const ENV: WizardEnvironment = {
   remotes: [
@@ -40,6 +50,7 @@ const ENV: WizardEnvironment = {
 
 describe('WizardState', () => {
   const close = vi.fn();
+  const nativeWindow = { label: 'dialog-wizard', listen: vi.fn(), close: vi.fn(), emit: vi.fn() };
   const showError = vi.fn();
   const activeBackend = signal('Local');
   const mountPluginMissing = signal(false);
@@ -51,6 +62,7 @@ describe('WizardState', () => {
     folderSize: vi.fn(),
     localFolders: vi.fn(),
     defaultLocalPath: vi.fn(),
+    verifyBisyncPaths: vi.fn(),
     presets: vi.fn(),
     network: vi.fn(),
     settings: vi.fn(),
@@ -82,15 +94,15 @@ describe('WizardState', () => {
   /** The history entries the wizard opened: what to call when the system takes one away, and how it gives one back. */
   let layers: { close: () => void; release: ReturnType<typeof vi.fn> }[] = [];
 
-  const create = async (data: unknown = null, renderReview = false): Promise<WizardState> => {
+  type DialogRefStub = Pick<MatDialogRef<unknown>, 'close'> &
+    Partial<Pick<MatDialogRef<unknown>, 'afterClosed'>>;
+
+  const configure = (data: unknown, renderReview: boolean, dialogRef?: DialogRefStub): void => {
     TestBed.configureTestingModule({
       imports: renderReview ? [WizardReviewStepComponent, MatIconTestingModule] : [],
       providers: [
         { provide: WizardState, useFactory: (): WizardState => new WizardState() },
-        {
-          provide: MatDialogRef,
-          useValue: { close, afterClosed: (): Observable<undefined> => of(undefined) },
-        },
+        ...(dialogRef ? [{ provide: MatDialogRef, useValue: dialogRef }] : []),
         { provide: MAT_DIALOG_DATA, useValue: data },
         {
           provide: WizardService,
@@ -146,6 +158,14 @@ describe('WizardState', () => {
             ]),
       ],
     });
+  };
+
+  const create = async (
+    data: unknown = null,
+    renderReview = false,
+    dialogRef: DialogRefStub = { close, afterClosed: (): Observable<undefined> => of(undefined) }
+  ): Promise<WizardState> => {
+    configure(data, renderReview, dialogRef);
     const component = TestBed.inject(WizardState);
     await component.load();
     return component;
@@ -167,6 +187,9 @@ describe('WizardState', () => {
     mountPluginMissing.set(false);
     mountPluginCheckSkipped.set(false);
     close.mockReset();
+    nativeWindow.close.mockReset();
+    nativeWindow.listen.mockReset();
+    nativeWindow.emit.mockReset().mockResolvedValue(undefined);
     showError.mockReset();
     activeBackend.set('Local');
     openRemoteInFiles.mockReset();
@@ -187,6 +210,7 @@ describe('WizardState', () => {
     wizard.folderSize.mockResolvedValue(10);
     wizard.localFolders.mockResolvedValue(['Documents', 'Notes']);
     wizard.defaultLocalPath.mockResolvedValue('/home/me/drive');
+    wizard.verifyBisyncPaths.mockResolvedValue(true);
     wizard.presets.mockReturnValue({ vfs: { vfs_cache_mode: 'full' }, mount: {} });
     wizard.settings.mockResolvedValue({
       afterRemote: true,
@@ -1120,14 +1144,19 @@ describe('WizardState', () => {
         TestBed.tick();
         expect(component.reviewTargetChanged()).toBe(true);
       }
+      let closing: Promise<void> | undefined;
       if (action === 'close') {
-        component.close();
-        expect(close).toHaveBeenCalledTimes(1);
+        closing = component.close();
+        expect(close).not.toHaveBeenCalled();
       }
       expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
       finish({ groups: [] });
       await running;
       expect(component.previewResult()).toBeNull();
+      if (closing) {
+        await closing;
+        expect(close).toHaveBeenCalledTimes(1);
+      }
       if (action === 'backend') {
         await component.runPreview();
         await component.apply();
@@ -1144,6 +1173,230 @@ describe('WizardState', () => {
       }
     }
   );
+
+  it.each(['save', 'start'] as const)(
+    'allows native window destruction only after a preview delayed at %s is cleaned up',
+    async delay => {
+      const unlisten = vi.fn();
+      nativeWindow.listen.mockResolvedValue(unlisten);
+      const ref = new ChildWindowRef(nativeWindow);
+      await ref.interceptNativeClose();
+      const component = await create(null, false, ref);
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+
+      const saved = deferred<{ id: string }>();
+      const started = deferred<{ jobId: number; executeId: string }>();
+      const stopped = deferred<boolean>();
+      const removed = deferred<boolean>();
+      const quickRuns = {
+        save: vi.fn().mockReturnValue(saved.promise),
+        start: vi.fn().mockReturnValue(started.promise),
+        stop: vi.fn().mockReturnValue(stopped.promise),
+        remove: vi.fn().mockReturnValue(removed.promise),
+      };
+      wizard.preview.mockImplementation(
+        WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+      );
+      const running = component.runPreview();
+      if (delay === 'start') {
+        saved.resolve({ id: 'temporary' });
+        await vi.waitFor(() => expect(quickRuns.start).toHaveBeenCalledTimes(1));
+      }
+
+      expect(nativeWindow.listen).toHaveBeenCalledWith(
+        'tauri://close-requested',
+        expect.any(Function)
+      );
+      nativeWindow.listen.mock.calls[0][1]();
+      expect(unlisten).not.toHaveBeenCalled();
+      expect(nativeWindow.close).not.toHaveBeenCalled();
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+
+      if (delay === 'save') {
+        saved.resolve({ id: 'temporary' });
+      } else {
+        const { executeId } = quickRuns.start.mock.calls[0][2];
+        started.resolve({ jobId: 7, executeId });
+        await vi.waitFor(() =>
+          expect(quickRuns.stop).toHaveBeenCalledExactlyOnceWith('temporary', {
+            backendName: 'Local',
+            jobId: 7,
+            executeId,
+            waitForCompletion: true,
+          })
+        );
+        expect(quickRuns.remove).not.toHaveBeenCalled();
+        expect(nativeWindow.close).not.toHaveBeenCalled();
+        stopped.resolve(true);
+      }
+
+      await vi.waitFor(() =>
+        expect(quickRuns.remove).toHaveBeenCalledExactlyOnceWith(
+          'temporary',
+          'Local',
+          quickRuns.save.mock.calls[0][3]
+        )
+      );
+      expect(nativeWindow.close).not.toHaveBeenCalled();
+      removed.resolve(true);
+      await running;
+      await vi.waitFor(() => expect(nativeWindow.close).toHaveBeenCalledOnce());
+      expect(unlisten).toHaveBeenCalledBefore(nativeWindow.close);
+      if (delay === 'save') expect(quickRuns.start).not.toHaveBeenCalled();
+      expect(component.previewResult()).toBeNull();
+    }
+  );
+
+  it.each([true, false])(
+    'waits for preview cleanup before Escape closes the Material dialog (stop succeeds: %s)',
+    async stopSucceeds => {
+      configure(null, true);
+      TestBed.configureTestingModule({ imports: [WizardModalComponent, CoverDialog] });
+      const dialog = TestBed.inject(MatDialog);
+      const config = { disableClose: true, enterAnimationDuration: 0, exitAnimationDuration: 0 };
+      const ref = dialog.open(WizardModalComponent, config);
+      const state = ref.componentRef?.injector.get(WizardState);
+      if (!state) throw new Error('Wizard state was not created');
+      TestBed.tick();
+      await settle();
+      state.chooseGoal('download');
+      await settle();
+      toReview(state);
+      TestBed.tick();
+
+      const started = deferred<{ jobId: number; executeId: string }>();
+      const stopped = deferred<boolean>();
+      const removed = deferred<boolean>();
+      const recovered = deferred<boolean>();
+      const quickRuns = {
+        save: vi.fn().mockResolvedValue({ id: 'temporary' }),
+        start: vi.fn().mockReturnValue(started.promise),
+        stop: vi.fn().mockReturnValue(stopped.promise),
+        remove: vi.fn().mockReturnValue(removed.promise),
+        recoverPreview: vi.fn().mockReturnValueOnce(recovered.promise).mockResolvedValueOnce(true),
+      };
+      wizard.preview.mockImplementation(
+        WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+      );
+      const running = state.runPreview();
+      await vi.waitFor(() => expect(quickRuns.start).toHaveBeenCalledOnce());
+
+      const escape = (): void => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      };
+      const cover = dialog.open(CoverDialog, config);
+      TestBed.tick();
+      escape();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
+      cover.close();
+      await vi.waitFor(() => expect(dialog.openDialogs).toEqual([ref]));
+
+      escape();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      expect(dialog.openDialogs).toContain(ref);
+      const preview = quickRuns.start.mock.calls[0][2];
+      started.resolve({ jobId: 7, executeId: preview.executeId });
+      await vi.waitFor(() =>
+        expect(quickRuns.stop).toHaveBeenCalledExactlyOnceWith('temporary', {
+          ...preview,
+          jobId: 7,
+          waitForCompletion: true,
+        })
+      );
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+      expect(dialog.openDialogs).toContain(ref);
+      stopped.resolve(stopSucceeds);
+
+      if (stopSucceeds) {
+        await vi.waitFor(() =>
+          expect(quickRuns.remove).toHaveBeenCalledExactlyOnceWith('temporary', 'Local', preview)
+        );
+        expect(dialog.openDialogs).toContain(ref);
+        removed.resolve(true);
+      } else {
+        await vi.waitFor(() =>
+          expect(quickRuns.recoverPreview).toHaveBeenCalledExactlyOnceWith('temporary', preview)
+        );
+        expect(dialog.openDialogs).toContain(ref);
+        recovered.resolve(false);
+        await vi.waitFor(() => expect(state.preview().state).toBe('failed'));
+        expect(dialog.openDialogs).toContain(ref);
+        expect(quickRuns.remove).not.toHaveBeenCalled();
+        escape();
+        expect(quickRuns.recoverPreview).toHaveBeenCalledTimes(2);
+      }
+
+      await running;
+      await vi.waitFor(() => expect(dialog.openDialogs).not.toContain(ref));
+    }
+  );
+
+  it('requires a fresh bisync target after a backend change on Review', async () => {
+    const component = await create();
+    component.chooseGoal('devices');
+    await settle();
+    component.chooseHomeFolder('Notes');
+    component.setRemotePath('old-folder');
+    toReview(component);
+    component.setInitialResyncMode('path2');
+
+    wizard.loadEnvironment.mockResolvedValueOnce({
+      ...ENV,
+      remotes: [{ name: 'drive', type: 'webdav' }],
+      home: '/nas',
+    });
+    activeBackend.set('NAS');
+    TestBed.tick();
+    expect(component.initialResyncMode()).toBe('path1');
+    expect(component.reviewTargetChanged()).toBe(true);
+    await component.runPreview();
+    await component.apply();
+    expect(wizard.preview).not.toHaveBeenCalled();
+    expect(wizard.apply).not.toHaveBeenCalled();
+
+    component.back();
+    expect(component.step()).toBe('when');
+    component.toReview();
+    expect(component.step()).toBe('where');
+    TestBed.tick();
+    await settle();
+    expect(wizard.loadEnvironment).toHaveBeenCalledTimes(2);
+    expect(component.remoteType()).toBe('webdav');
+    expect(component.localPath()).toBe('');
+    expect(component.remotePath()).toBe('');
+    expect(component.whereValid()).toBe(false);
+    toReview(component);
+    expect(component.step()).toBe('where');
+
+    component.setLocalPath('/nas/folder');
+    component.setRemotePath('new-folder');
+    wizard.verifyBisyncPaths.mockResolvedValueOnce(false);
+    await component.afterWhere();
+    expect(component.step()).toBe('where');
+
+    wizard.verifyBisyncPaths.mockResolvedValueOnce(true);
+    await component.afterWhere();
+    expect(wizard.verifyBisyncPaths).toHaveBeenLastCalledWith('drive', '/nas/folder', 'new-folder');
+    expect(component.step()).toBe('when');
+    component.toReview();
+    expect(component.step()).toBe('review');
+    expect(component.reviewTargetChanged()).toBe(false);
+    await component.apply();
+    expect(wizard.apply).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        resync: expect.objectContaining({
+          backendName: 'NAS',
+          path1: '/nas/folder',
+          path2: 'drive:new-folder',
+          mode: 'path1',
+        }),
+      })
+    );
+  });
 
   it.each(['previewCancelFailed', 'previewCleanupFailed'] as const)(
     'allows recovery after %s and waits for it before starting again',

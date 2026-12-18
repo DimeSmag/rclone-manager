@@ -1,4 +1,3 @@
-import { HttpErrorResponse } from '@angular/common/http';
 import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { merge } from 'rxjs';
@@ -181,7 +180,8 @@ export class QuickRunService extends TauriBaseService {
   async save(
     input: QuickRunInput,
     backendName?: string,
-    reportAutomationError = false
+    reportAutomationError = false,
+    preview?: QuickRunPreview
   ): Promise<QuickRunSaveResult | null> {
     this._isSaving.set(true);
     try {
@@ -193,13 +193,14 @@ export class QuickRunService extends TauriBaseService {
             quickRun: input,
             ...(backendName !== undefined ? { backendName } : {}),
             ...(reportAutomationError ? { reportAutomationError } : {}),
+            ...(preview ? { preview } : {}),
           });
 
       if (!saved) return null;
 
       const { automationError, ...record } = saved;
       if (automationError) this.notificationService.showError(automationError);
-      this.mergeIntoStore(record);
+      if (!preview) this.mergeIntoStore(record);
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
@@ -210,11 +211,12 @@ export class QuickRunService extends TauriBaseService {
   }
 
   /** Delete a quick run by id. */
-  async remove(id: string, backendName?: string): Promise<boolean> {
+  async remove(id: string, backendName?: string, preview?: QuickRunPreview): Promise<boolean> {
     try {
       const automationError = await this.invokeWithNotification<string | null>('delete_quick_run', {
         quickRunId: id,
         ...(backendName !== undefined ? { backendName } : {}),
+        ...(preview ? { preview } : {}),
       });
       if (automationError) this.notificationService.showError(automationError);
       this._quickRuns.update(list => list.filter(qr => qr.id !== id));
@@ -272,43 +274,35 @@ export class QuickRunService extends TauriBaseService {
   async start(
     id: string,
     resync?: BisyncResyncOptions,
-    preview?: QuickRunPreview
+    preview?: QuickRunPreview,
+    executeId?: string
   ): Promise<OperationExecutionResult | null> {
     const qr = this._quickRuns().find(q => q.id === id);
-    if (!qr) return null;
+    if (!qr && !preview) return null;
 
     return await this.executeAction(id, 'start', async () => {
       try {
-        const result = await this.invokeWithNotification<OperationExecutionResult>(
-          'start_quick_run',
-          {
-            quickRunId: id,
-            ...(resync ? { resync } : {}),
-            ...(preview ? { preview } : {}),
-          },
-          {
-            successKey: 'flow.quickRun.success.started',
-            successParams: { name: qr.name },
-            errorKey: 'flow.quickRun.errors.failedStart',
-            errorParams: { name: qr.name },
-          }
-        );
+        const args = {
+          quickRunId: id,
+          ...(resync ? { resync } : {}),
+          ...(preview ? { preview } : {}),
+          ...(executeId ? { executeId } : {}),
+        };
+        const result =
+          qr && !preview
+            ? await this.invokeWithNotification<OperationExecutionResult>('start_quick_run', args, {
+                successKey: 'flow.quickRun.success.started',
+                successParams: { name: qr.name },
+                errorKey: 'flow.quickRun.errors.failedStart',
+                errorParams: { name: qr.name },
+              })
+            : await this.invokeCommand<OperationExecutionResult>('start_quick_run', args);
         await this.refreshOperationStates();
         return result;
       } catch (err) {
         console.error('[QuickRunService] start_quick_run failed:', err);
         if (resync) await this.refresh();
-        if (preview) {
-          const response = err instanceof Error ? err.cause : undefined;
-          const rejection = this.isTauri
-            ? err
-            : response instanceof HttpErrorResponse && response.error?.success === false
-              ? response.error.error
-              : undefined;
-          if (typeof rejection !== 'string' || rejection === 'backendErrors.job.startUnconfirmed') {
-            throw err;
-          }
-        }
+        if ((preview || executeId) && this.isUnconfirmedStart(err)) throw err;
         return null;
       }
     });
@@ -319,7 +313,7 @@ export class QuickRunService extends TauriBaseService {
     id: string,
     target: { backendName: string; jobId: number; executeId: string; waitForCompletion?: boolean }
   ): Promise<boolean>;
-  async stop(id: string, target?: { backendName: string }): Promise<void>;
+  async stop(id: string, target?: { backendName: string; throwOnError?: boolean }): Promise<void>;
   async stop(
     id: string,
     target?: {
@@ -327,9 +321,11 @@ export class QuickRunService extends TauriBaseService {
       jobId?: number;
       executeId?: string;
       waitForCompletion?: boolean;
+      throwOnError?: boolean;
     }
   ): Promise<boolean | void> {
-    const args = { quickRunId: id, ...target };
+    const { throwOnError, ...scope } = target ?? {};
+    const args = { quickRunId: id, ...scope };
     const exact = target?.jobId !== undefined;
     const qr = this._quickRuns().find(q => q.id === id);
     return this.executeAction(id, 'stop', async () => {
@@ -345,6 +341,7 @@ export class QuickRunService extends TauriBaseService {
         return true;
       } catch (err) {
         console.error('[QuickRunService] stop_quick_run failed:', err);
+        if (throwOnError) throw err;
         return exact ? false : undefined;
       } finally {
         await this.refreshOperationStates();

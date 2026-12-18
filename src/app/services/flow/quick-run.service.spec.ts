@@ -502,6 +502,20 @@ describe('QuickRunService', () => {
       expect(service.actionInProgress()['qr-1']).toBeUndefined();
     });
 
+    it('propagates a stop failure to Undo while preserving the normal Stop behavior', async () => {
+      const failure = new Error('stop failed');
+      invokeSpy.mockRejectedValue(failure);
+
+      await expect(service.stop('qr-1')).resolves.toBeUndefined();
+      await expect(service.stop('qr-1', { backendName: 'Local', throwOnError: true })).rejects.toBe(
+        failure
+      );
+      expect(invokeSpy).toHaveBeenLastCalledWith('stop_quick_run', {
+        quickRunId: 'qr-1',
+        backendName: 'Local',
+      });
+    });
+
     it('start refreshes the job, mount and serve stores before the button is released', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();

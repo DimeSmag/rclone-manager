@@ -571,11 +571,12 @@ async fn send_job_request(
     }
 
     let unconfirmed_start = |error: String| {
-        if metadata.dry_run
-            && matches!(
-                metadata.starter,
-                Some(Starter::QuickRun { workflow: None, .. })
-            )
+        if metadata.resync.is_some()
+            || (metadata.dry_run
+                && matches!(
+                    metadata.starter,
+                    Some(Starter::QuickRun { workflow: None, .. })
+                ))
         {
             warn!(
                 "Could not confirm submission of '{}': {error}",
@@ -1374,6 +1375,144 @@ pub(crate) async fn stop_rclone_job_group(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Resolves a wizard Resync against the rclone instance that received it. When the start
+/// response was lost, an empty list alone cannot distinguish a completed run from a late start.
+pub async fn stop_resync_execution(
+    app: AppHandle,
+    backend_name: String,
+    execute_id: String,
+    remote_name: String,
+    starter: Starter,
+    start_confirmed: bool,
+) -> Result<(), String> {
+    let manager = app.state::<BackendManager>();
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+    let backend = manager.get(&backend_name).await.ok_or_else(lost)?;
+    let matches = |kind: &JobType, remote: &str, id: Option<&str>, source: Option<&Starter>| {
+        kind == &JobType::Bisync
+            && id == Some(execute_id.as_str())
+            && match &starter {
+                Starter::QuickRun { id, .. } => starter::quick_run_id(source) == Some(id),
+                _ => remote == remote_name && source == Some(&starter),
+            }
+    };
+    let jobs = manager.job_cache_for(&backend_name);
+    let known = start_confirmed
+        || jobs.get_jobs().await.iter().any(|job| {
+            matches(
+                &job.job_type,
+                &job.remote_name,
+                job.execute_id.as_deref(),
+                job.starter.as_ref(),
+            )
+        });
+    let transport = RoutingTransport::for_backend(app, backend);
+    let found = stop_matching_rclone_jobs(transport.as_ref(), "jobids", |job| {
+        matches(
+            &job.job_type,
+            &job.remote_name,
+            job.execute_id.as_deref(),
+            job.starter.as_ref(),
+        )
+    })
+    .await?;
+    if known || found { Ok(()) } else { Err(lost()) }
+}
+
+pub(crate) async fn stop_matching_rclone_jobs(
+    transport: &dyn RcloneTransport,
+    ids_key: &str,
+    matches: impl Fn(&JobMetadata) -> bool,
+) -> Result<bool, String> {
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+
+    let list = transport.rpc(job::LIST, None).await.map_err(|_| lost())?;
+    let engine_id = list["executeId"].as_str().ok_or_else(lost)?;
+    let ids: Vec<u64> = serde_json::from_value(list[ids_key].clone()).map_err(|_| lost())?;
+    let mut matched = false;
+    if !ids.is_empty() {
+        let inputs: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"_path": job::STATUS, "jobid": id}))
+            .collect();
+        let response = transport
+            .rpc(job::BATCH, Some(&json!({"inputs": inputs})))
+            .await
+            .map_err(|_| lost())?;
+        let results = response["results"]
+            .as_array()
+            .filter(|results| results.len() == ids.len())
+            .ok_or_else(lost)?;
+        let mut groups = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+        for (jobid, status) in ids.into_iter().zip(results) {
+            if status["error"] == "job not found" {
+                continue;
+            }
+            let group = status["group"]
+                .as_str()
+                .filter(|_| {
+                    status["finished"].is_boolean()
+                        && status["id"] == jobid
+                        && status["executeId"] == engine_id
+                })
+                .ok_or_else(lost)?;
+            if JobMetadata::from_group(group).is_some_and(|job| matches(&job)) {
+                matched = true;
+                if status["finished"] == false {
+                    groups.entry(group).or_default().push(jobid);
+                }
+            }
+        }
+        for (group, jobs) in groups {
+            stop_rclone_job_group(transport, group)
+                .await
+                .map_err(|_| lost())?;
+            for jobid in jobs {
+                wait_for_job_to_finish(transport, jobid, group, Duration::from_secs(30)).await?;
+            }
+        }
+    }
+    Ok(matched)
+}
+
+pub(crate) async fn wait_for_job_to_finish(
+    transport: &dyn RcloneTransport,
+    jobid: u64,
+    group: &str,
+    deadline: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(deadline, async {
+        let args = json!({"jobid": jobid});
+        loop {
+            match transport.rpc(job::STATUS, Some(&args)).await {
+                Ok(status)
+                    if status["group"]
+                        .as_str()
+                        .is_some_and(|current| current != group) =>
+                {
+                    return Ok(());
+                }
+                Ok(status) if status["group"] == group && status["finished"] == true => {
+                    return Ok(());
+                }
+                Ok(status) if status["group"] == group && status["finished"] == false => {}
+                Ok(_) => return Err(BackendError::Other("Invalid job status response".into())),
+                Err(BackendError::Rpc {
+                    status: 500,
+                    message,
+                    ..
+                }) if message.contains("job not found") => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))
 }
 
 pub async fn stop_jobs_by_group(app: AppHandle, group: String) -> Result<(), String> {

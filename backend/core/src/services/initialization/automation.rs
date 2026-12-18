@@ -97,6 +97,7 @@ impl AutostartTasks {
                                 None,
                                 execution,
                                 None,
+                                false,
                             )
                             .await?;
                             // A serve is no job, so it is done once it runs.
