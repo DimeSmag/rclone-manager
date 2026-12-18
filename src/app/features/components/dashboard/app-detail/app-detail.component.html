@@ -217,6 +217,7 @@
           <app-operation-control
             [config]="opConfig"
             [dryRun]="isDryRun()"
+            [canResync]="resyncTarget() !== null"
             [reports]="activeReports()"
             (toggleDryRun)="toggleDryRun()"
             (resyncRequested)="confirmResync()"

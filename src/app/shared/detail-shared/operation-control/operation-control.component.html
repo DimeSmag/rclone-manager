@@ -126,7 +126,8 @@
               config().isLoading ||
               !config().profileName ||
               !config().pathConfig.hasSource ||
-              !config().pathConfig.hasDestination
+              !config().pathConfig.hasDestination ||
+              !canResync()
             "
             (click)="resyncRequested.emit()"
           >

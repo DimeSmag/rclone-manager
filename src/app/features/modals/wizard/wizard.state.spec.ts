@@ -69,6 +69,7 @@ describe('WizardState', () => {
     localFolders: vi.fn(),
     defaultLocalPath: vi.fn(),
     verifyBisyncPaths: vi.fn(),
+    localFolderExists: vi.fn(),
     presets: vi.fn(),
     network: vi.fn(),
     settings: vi.fn(),
@@ -222,6 +223,7 @@ describe('WizardState', () => {
     wizard.localFolders.mockResolvedValue(['Documents', 'Notes']);
     wizard.defaultLocalPath.mockResolvedValue('/home/me/drive');
     wizard.verifyBisyncPaths.mockResolvedValue(true);
+    wizard.localFolderExists.mockResolvedValue(true);
     wizard.presets.mockReturnValue({ vfs: { vfs_cache_mode: 'full' }, mount: {} });
     wizard.settings.mockResolvedValue({
       afterRemote: true,
@@ -1093,6 +1095,7 @@ describe('WizardState', () => {
     await settle();
     component.chooseHomeFolder('Notes');
     toReview(component);
+    await settle();
     let finishPreview!: (result: null) => void;
     wizard.preview.mockReturnValue(new Promise<null>(resolve => (finishPreview = resolve)));
     const running = component.runPreview();
@@ -1359,6 +1362,7 @@ describe('WizardState', () => {
       component.chooseHomeFolder('Notes');
       component.setRemotePath('old-folder');
       toReview(component);
+      await settle();
       component.setInitialResyncMode('path2');
 
       const pending = deferred<{ groups: [] }>();
@@ -1650,6 +1654,85 @@ describe('WizardState', () => {
         },
       })
     );
+  });
+
+  it('disables initial bisync preview with an explanation when the local folder does not exist yet, while keeping Apply available', async () => {
+    wizard.localFolderExists.mockResolvedValue(false);
+    const state = await create(null, true);
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('NewFolder');
+    toReview(state);
+    await settle();
+
+    expect(wizard.localFolderExists).toHaveBeenCalledWith('/home/me/NewFolder');
+    expect(state.previewLocalStatus()).toBe('missing');
+
+    const fixture = TestBed.createComponent(WizardReviewStepComponent);
+    fixture.detectChanges();
+    const review = fixture.nativeElement as HTMLElement;
+    expect(review.textContent).toContain('modals.wizard.preview.bisyncMissingLocal');
+    const previewButton = Array.from(review.querySelectorAll('button')).find(button =>
+      button.textContent?.includes('modals.wizard.preview.run')
+    );
+    expect(previewButton?.disabled).toBe(true);
+
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    wizard.apply.mockResolvedValue({
+      destination: 'quick_run',
+      quickRun: { id: 'qr-1', name: 'Drive' },
+      firstRunDone: true,
+      execution: null,
+    });
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operationType: 'bisync' }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({
+        resync: expect.objectContaining({ path1: '/home/me/NewFolder', mode: 'path1' }),
+      })
+    );
+  });
+
+  it('ignores a stale local-folder preview check when returning to Review with an existing folder', async () => {
+    const firstCheck = deferred<boolean | null>();
+    const secondCheck = deferred<boolean | null>();
+    wizard.localFolderExists
+      .mockReturnValueOnce(firstCheck.promise)
+      .mockReturnValueOnce(secondCheck.promise);
+
+    const state = await create();
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    expect(state.previewLocalStatus()).toBe('checking');
+
+    // Preview is blocked while the existence check is still running.
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    // Go back and re-enter Review to trigger a newer check for the same folder.
+    state.back();
+    state.toReview();
+    secondCheck.resolve(true);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('ready');
+
+    // The stale response from the earlier check must not flip status back to missing.
+    firstCheck.resolve(false);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('ready');
+
+    wizard.preview.mockResolvedValue({
+      counts: { transfers: 1, bytes: 10, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+    });
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
   });
 
   it.each(['profile', 'quick_run'] as const)(

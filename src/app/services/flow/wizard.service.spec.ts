@@ -359,6 +359,25 @@ describe('WizardService', () => {
     );
   });
 
+  it('checks whether a local folder already exists for initial bisync preview', async () => {
+    getStat.mockReset();
+    expect(await service.localFolderExists('   ')).toBe(false);
+    expect(getStat).not.toHaveBeenCalled();
+
+    getStat.mockResolvedValueOnce({ item: { IsDir: true } });
+    expect(await service.localFolderExists('/home/me/Notes')).toBe(true);
+    expect(getStat).toHaveBeenLastCalledWith('/', 'home/me/Notes', expect.anything(), 'quickrun');
+
+    getStat.mockResolvedValueOnce({ item: null });
+    expect(await service.localFolderExists('/home/me/NewFolder')).toBe(false);
+
+    getStat.mockResolvedValueOnce({ item: { IsDir: false } });
+    expect(await service.localFolderExists('/home/me/file.txt')).toBeNull();
+
+    getStat.mockRejectedValueOnce(new Error('permission denied'));
+    expect(await service.localFolderExists('/root/secret')).toBeNull();
+  });
+
   describe('preview', () => {
     const previewJob = {
       backendName: 'Local',
@@ -698,10 +717,41 @@ describe('WizardService', () => {
       save.mockResolvedValue(null);
       expect(await service.preview(input(), 'p')).toBeNull();
       expect(start).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
       save.mockResolvedValue({ id: 'tmp' });
       start.mockResolvedValue(null);
       expect(await service.preview(input(), 'p')).toBeNull();
       expect(remove).toHaveBeenCalledWith('tmp', 'Local', preview);
+    });
+
+    it('cleans up an unconfirmed preview creation by executeId without starting and retries cleanup safely', async () => {
+      save.mockRejectedValueOnce(new Error('response lost'));
+      remove.mockResolvedValueOnce(true);
+
+      expect(await service.preview(input(), 'p')).toBeNull();
+      expect(start).not.toHaveBeenCalled();
+      expect(remove).toHaveBeenCalledExactlyOnceWith('', 'Local', preview);
+
+      save.mockRejectedValueOnce(new Error('response lost'));
+      remove.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+      let error: unknown;
+      try {
+        await service.preview(input(), 'p');
+      } catch (caught) {
+        error = caught;
+      }
+      expect(start).not.toHaveBeenCalled();
+      expect(error).toBeInstanceOf(WizardPreviewError);
+      if (!(error instanceof WizardPreviewError) || !error.recover) {
+        throw new Error('expected retryable cleanup error');
+      }
+      expect(error.message).toBe('modals.bisyncResync.previewCleanupFailed');
+      await error.recover();
+      expect(remove.mock.calls.slice(1)).toEqual([
+        ['', 'Local', save.mock.calls[1][3]],
+        ['', 'Local', save.mock.calls[1][3]],
+      ]);
     });
   });
 
@@ -930,6 +980,7 @@ describe('WizardService', () => {
 
         invoke.mockRejectedValueOnce(new Error('stop failed'));
         await expect(service.undo(result, 'drive', 'bisync')).rejects.toThrow('stop failed');
+        expect(stop).not.toHaveBeenCalled();
         expect(remove).not.toHaveBeenCalled();
         expect(saveRemoteSettings).toHaveBeenCalledTimes(destination === 'profile' ? 1 : 0);
 
@@ -955,6 +1006,11 @@ describe('WizardService', () => {
             resync.backendRevision
           );
         } else {
+          expect(stop).toHaveBeenCalledExactlyOnceWith('qr-1', {
+            backendName: 'Local',
+            backendRevision: resync.backendRevision,
+            throwOnError: true,
+          });
           expect(remove).toHaveBeenCalledExactlyOnceWith(
             'qr-1',
             'Local',
@@ -1541,6 +1597,59 @@ describe('WizardService', () => {
       await expect(
         service.undo({ backendName: 'Local', name: quickRun.name, quickRun }, 'drive', 'copy')
       ).rejects.toThrow('stop failed');
+      expect(remove).not.toHaveBeenCalled();
+    });
+
+    it('stops a follow-up bisync Quick Run before deletion and preserves it on stop failure', async () => {
+      const setup = {
+        backendName: 'Local',
+        backendRevision: 'revision',
+        destination: 'quick_run' as const,
+        name: quickRun.name,
+        quickRun,
+        execution: { executeId: 'exec-1', jobId: 7 },
+      };
+      const order: string[] = [];
+      invoke.mockImplementation(async (command: string) => {
+        order.push(command);
+      });
+      stop.mockRejectedValueOnce(new Error('follow-up stop failed'));
+
+      await expect(service.undo(setup, 'drive', 'bisync')).rejects.toThrow('follow-up stop failed');
+      expect(stop).toHaveBeenCalledExactlyOnceWith('qr-1', {
+        backendName: 'Local',
+        backendRevision: 'revision',
+        throwOnError: true,
+      });
+      expect(remove).not.toHaveBeenCalled();
+
+      order.length = 0;
+      stop.mockImplementationOnce(async () => {
+        order.push('stop_quick_run');
+      });
+      remove.mockImplementationOnce(async () => {
+        order.push('delete_quick_run');
+        return true;
+      });
+
+      await service.undo(setup, 'drive', 'bisync');
+      expect(order).toEqual(['stop_resync_execution', 'stop_quick_run', 'delete_quick_run']);
+      expect(stop).toHaveBeenLastCalledWith('qr-1', {
+        backendName: 'Local',
+        backendRevision: 'revision',
+        throwOnError: true,
+      });
+      expect(remove).toHaveBeenCalledExactlyOnceWith('qr-1', 'Local', undefined, 'revision');
+
+      activeBackend.set('NAS');
+      invoke.mockClear();
+      stop.mockClear();
+      remove.mockClear();
+      await expect(service.undo(setup, 'drive', 'bisync')).rejects.toThrow(
+        'backendErrors.operations.bisyncTargetChanged'
+      );
+      expect(invoke).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
       expect(remove).not.toHaveBeenCalled();
     });
 

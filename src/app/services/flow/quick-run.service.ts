@@ -19,7 +19,7 @@ import { EventListenersService } from '../infrastructure/system/event-listeners.
 import { CoalescedTask } from 'src/app/shared/utils/coalesced-task.util';
 import { findUniqueName } from '../remote/utils/unique-name.util';
 
-interface QuickRunSaveResult extends QuickRun {
+export interface QuickRunSaveResult extends QuickRun {
   automationError?: string;
 }
 
@@ -208,7 +208,7 @@ export class QuickRunService extends TauriBaseService {
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
-      if (wizardSaveId && this.commandRejection(err) === undefined) throw err;
+      if ((wizardSaveId || preview) && this.commandRejection(err) === undefined) throw err;
       return null;
     } finally {
       this._isSaving.set(false);
@@ -230,8 +230,10 @@ export class QuickRunService extends TauriBaseService {
         ...(backendRevision !== undefined ? { backendRevision } : {}),
       });
       if (automationError) this.notificationService.showError(automationError);
-      this._quickRuns.update(list => list.filter(qr => qr.id !== id));
-      if (this._selectedId() === id) this._selectedId.set(null);
+      if (!preview) {
+        this._quickRuns.update(list => list.filter(qr => qr.id !== id));
+        if (this._selectedId() === id) this._selectedId.set(null);
+      }
       return true;
     } catch (err) {
       console.error('[QuickRunService] delete_quick_run failed:', err);
@@ -326,11 +328,15 @@ export class QuickRunService extends TauriBaseService {
     id: string,
     target: { backendName: string; jobId: number; executeId: string; waitForCompletion?: boolean }
   ): Promise<boolean>;
-  async stop(id: string, target?: { backendName: string; throwOnError?: boolean }): Promise<void>;
+  async stop(
+    id: string,
+    target?: { backendName: string; backendRevision?: string; throwOnError?: boolean }
+  ): Promise<void>;
   async stop(
     id: string,
     target?: {
       backendName: string;
+      backendRevision?: string;
       jobId?: number;
       executeId?: string;
       waitForCompletion?: boolean;

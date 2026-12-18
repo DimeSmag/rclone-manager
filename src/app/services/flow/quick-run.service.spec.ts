@@ -282,6 +282,36 @@ describe('QuickRunService', () => {
       expect(service.quickRuns()).toEqual([]);
     });
 
+    it('rethrows a lost preview save response while returning null on confirmed rejection', async () => {
+      const { id: _id, ...input } = mockQuickRun;
+      const preview = { backendName: 'Local', executeId: 'preview-1' };
+      const rejected = new Error('Preview rejected', {
+        cause: new HttpErrorResponse({
+          status: 500,
+          error: { success: false, error: 'Preview rejected' },
+        }),
+      });
+      invokeSpy.mockRejectedValueOnce(rejected);
+      await expect(service.save(input, 'Local', true, preview)).resolves.toBeNull();
+
+      const lost = new Error('Cannot reach the API server.', {
+        cause: new HttpErrorResponse({ status: 0 }),
+      });
+      invokeSpy.mockRejectedValueOnce(lost);
+      await expect(service.save(input, 'Local', true, preview)).rejects.toBe(lost);
+
+      invokeSpy.mockResolvedValueOnce([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockResolvedValueOnce(null);
+      await expect(service.remove('', 'Local', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenLastCalledWith('delete_quick_run', {
+        quickRunId: '',
+        backendName: 'Local',
+        preview,
+      });
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
+    });
+
     it('duplicate should open editor modal with unique -1 name and cloned config', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
@@ -529,12 +559,13 @@ describe('QuickRunService', () => {
       invokeSpy.mockRejectedValue(failure);
 
       await expect(service.stop('qr-1')).resolves.toBeUndefined();
-      await expect(service.stop('qr-1', { backendName: 'Local', throwOnError: true })).rejects.toBe(
-        failure
-      );
+      await expect(
+        service.stop('qr-1', { backendName: 'Local', backendRevision: 'rev-1', throwOnError: true })
+      ).rejects.toBe(failure);
       expect(invokeSpy).toHaveBeenLastCalledWith('stop_quick_run', {
         quickRunId: 'qr-1',
         backendName: 'Local',
+        backendRevision: 'rev-1',
       });
     });
 

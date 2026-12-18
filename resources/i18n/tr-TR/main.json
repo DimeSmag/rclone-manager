@@ -3289,6 +3289,7 @@
       "preview": {
         "title": "Önce ne olacağını gör",
         "description": "Deneme çalıştırması iki tarafı karşılaştırır ve kopyalayacağı, değiştireceği ya da sileceği her dosyayı listeler. Hiçbir dosya değişmez.",
+        "bisyncMissingLocal": "Yerel klasör henüz yok, bu yüzden klasörü oluşturmadan deneme çalıştırması başlatılamaz. Yine de kurabilirsin; başlattığında klasör oluşturulur.",
         "run": "Neyin değişeceğini göster",
         "running": "Dosyalar karşılaştırılıyor…",
         "checked": {

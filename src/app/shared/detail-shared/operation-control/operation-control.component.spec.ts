@@ -95,6 +95,10 @@ describe('OperationControlComponent file reports', () => {
       fixture.detectChanges();
       expect(find(host)?.disabled).toBe(true);
     }
+    fixture.componentRef.setInput('config', config('bisync', configured));
+    fixture.componentRef.setInput('canResync', false);
+    fixture.detectChanges();
+    expect(find(host)?.disabled).toBe(true);
   });
 
   it('offers the reports to choose from for sync, copy and move only', () => {

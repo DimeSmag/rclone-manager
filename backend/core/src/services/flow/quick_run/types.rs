@@ -1,9 +1,13 @@
 //! Types and data structures for the Flow workspace Quick Run feature.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Notify;
 
 use crate::utils::types::remotes::{OperationType, dest_path, source_paths};
 
@@ -162,13 +166,177 @@ pub(crate) struct ActiveQuickRunPreview {
     pub(crate) record: QuickRun,
     pub(crate) backend: crate::rclone::backend::types::Backend,
     pub(crate) start_submitted: bool,
+    pub(crate) job_id: Option<u64>,
+    pub(crate) created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecoveredQuickRunPreview {
+    pub(crate) quick_run_id: String,
+    pub(crate) recovered_at: Instant,
 }
 
 /// Temporary runs and recovery confirmations for one backend, keyed by execution ID.
 #[derive(Debug, Default)]
 pub(crate) struct QuickRunPreviews {
     pub(crate) active: HashMap<String, ActiveQuickRunPreview>,
-    pub(crate) recovered: HashMap<String, String>,
+    pub(crate) recovered: HashMap<String, RecoveredQuickRunPreview>,
+}
+
+const CONFIRMED_STOP_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[derive(Debug, Default)]
+struct QuickRunLaunchInner {
+    in_flight: HashMap<String, usize>,
+    deleting: HashMap<String, usize>,
+    unconfirmed: HashMap<String, HashSet<String>>,
+    confirmed_stops: HashMap<(String, String), Instant>,
+}
+
+/// Coordinates in-flight Quick Run launches with deletion on a single backend so a launch
+/// that has not registered a job in `JobCache` yet cannot outlive Undo / deletion.
+#[derive(Debug, Default)]
+pub(crate) struct QuickRunLaunchRegistry {
+    inner: SyncMutex<QuickRunLaunchInner>,
+    notify: Notify,
+}
+
+impl QuickRunLaunchRegistry {
+    pub(crate) fn begin_launch(self: &Arc<Self>, id: &str) -> Result<QuickRunLaunchGuard, String> {
+        let mut inner = self.inner.lock();
+        if inner.deleting.contains_key(id) {
+            return Err(
+                crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => id),
+            );
+        }
+        *inner.in_flight.entry(id.to_owned()).or_insert(0) += 1;
+        Ok(QuickRunLaunchGuard {
+            registry: Arc::clone(self),
+            id: id.to_owned(),
+        })
+    }
+
+    pub(crate) fn begin_delete(self: &Arc<Self>, id: &str) -> QuickRunDeleteGuard {
+        let mut inner = self.inner.lock();
+        *inner.deleting.entry(id.to_owned()).or_insert(0) += 1;
+        QuickRunDeleteGuard {
+            registry: Arc::clone(self),
+            id: id.to_owned(),
+        }
+    }
+
+    pub(crate) fn is_deleting(&self, id: &str) -> bool {
+        self.inner.lock().deleting.contains_key(id)
+    }
+
+    pub(crate) fn record_unconfirmed(&self, id: &str, execute_id: &str) {
+        self.inner
+            .lock()
+            .unconfirmed
+            .entry(id.to_owned())
+            .or_default()
+            .insert(execute_id.to_owned());
+    }
+
+    pub(crate) fn is_unconfirmed(&self, id: &str, execute_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unconfirmed
+            .get(id)
+            .is_some_and(|entries| entries.contains(execute_id))
+    }
+
+    pub(crate) fn record_confirmed_stop(&self, id: &str, execute_id: &str) {
+        let mut inner = self.inner.lock();
+        let now = Instant::now();
+        inner.confirmed_stops.retain(|_, confirmed_at| {
+            now.saturating_duration_since(*confirmed_at) < CONFIRMED_STOP_TTL
+        });
+        if let Some(entries) = inner.unconfirmed.get_mut(id) {
+            entries.remove(execute_id);
+            if entries.is_empty() {
+                inner.unconfirmed.remove(id);
+            }
+        }
+        inner
+            .confirmed_stops
+            .insert((id.to_owned(), execute_id.to_owned()), now);
+    }
+
+    pub(crate) fn is_stop_confirmed(&self, id: &str, execute_id: &str) -> bool {
+        self.is_stop_confirmed_at(id, execute_id, Instant::now())
+    }
+
+    fn is_stop_confirmed_at(&self, id: &str, execute_id: &str, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        inner.confirmed_stops.retain(|_, confirmed_at| {
+            now.saturating_duration_since(*confirmed_at) < CONFIRMED_STOP_TTL
+        });
+        inner
+            .confirmed_stops
+            .contains_key(&(id.to_owned(), execute_id.to_owned()))
+    }
+
+    pub(crate) fn unconfirmed_for(&self, id: &str) -> HashSet<String> {
+        self.inner
+            .lock()
+            .unconfirmed
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_all_unconfirmed(&self, id: &str) {
+        self.inner.lock().unconfirmed.remove(id);
+    }
+
+    pub(crate) async fn wait_for_in_flight(&self, id: &str) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.lock().in_flight.get(id).copied().unwrap_or(0) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(crate) struct QuickRunLaunchGuard {
+    registry: Arc<QuickRunLaunchRegistry>,
+    id: String,
+}
+
+impl Drop for QuickRunLaunchGuard {
+    fn drop(&mut self) {
+        let mut inner = self.registry.inner.lock();
+        if let Some(count) = inner.in_flight.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                inner.in_flight.remove(&self.id);
+            }
+        }
+        drop(inner);
+        self.registry.notify.notify_waiters();
+    }
+}
+
+pub(crate) struct QuickRunDeleteGuard {
+    registry: Arc<QuickRunLaunchRegistry>,
+    id: String,
+}
+
+impl Drop for QuickRunDeleteGuard {
+    fn drop(&mut self) {
+        let mut inner = self.registry.inner.lock();
+        if let Some(count) = inner.deleting.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                inner.deleting.remove(&self.id);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +549,22 @@ mod tests {
         assert_eq!(dest(json!({"mountPoint": "/mnt"})).as_deref(), Some("/mnt"));
         assert_eq!(dest(json!({"dest": "  "})), None);
         assert_eq!(with_config(json!({})).dest_path(), None);
+    }
+
+    #[test]
+    fn confirmed_stop_clears_unconfirmed_and_expires_after_ttl() {
+        let registry = QuickRunLaunchRegistry::default();
+        registry.record_unconfirmed("qr-1", "exec-1");
+        assert!(registry.is_unconfirmed("qr-1", "exec-1"));
+
+        registry.record_confirmed_stop("qr-1", "exec-1");
+        assert!(!registry.is_unconfirmed("qr-1", "exec-1"));
+        assert!(registry.is_stop_confirmed("qr-1", "exec-1"));
+
+        let before_expiry = Instant::now() + CONFIRMED_STOP_TTL - std::time::Duration::from_secs(5);
+        assert!(registry.is_stop_confirmed_at("qr-1", "exec-1", before_expiry));
+
+        let after_expiry = Instant::now() + CONFIRMED_STOP_TTL + std::time::Duration::from_secs(1);
+        assert!(!registry.is_stop_confirmed_at("qr-1", "exec-1", after_expiry));
     }
 }

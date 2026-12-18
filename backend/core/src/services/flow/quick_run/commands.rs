@@ -1,18 +1,20 @@
 //! Tauri commands for the Flow workspace Quick Run feature.
 use crate::context::AppHandle;
-use crate::rclone::backend::BackendManager;
-use crate::rclone::backend::routing_transport::RoutingTransport;
+use crate::rclone::backend::{BackendError, BackendManager, routing_transport::RoutingTransport};
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::json;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use crate::{
     rclone::commands::{
         common::parse_common_config,
         job::{
-            JobMetadata, stop_job_on_backend, stop_matching_rclone_jobs, stop_rclone_job_group,
-            wait_for_job_to_finish,
+            JobMetadata, stop_job_on_backend, stop_matching_rclone_executions,
+            stop_matching_rclone_jobs, stop_rclone_job_group, wait_for_job_to_finish,
         },
         job_chain::ChainMode,
         mount::{MountParams, mount_remote},
@@ -20,7 +22,10 @@ use crate::{
         sync::{invalid_option, lookup_dry_run, submit_transfer_batch, validate_bisync_target},
     },
     services::{
-        flow::quick_run::types::{ActiveQuickRunPreview, QuickRun, QuickRunInput, QuickRunPreview},
+        flow::quick_run::types::{
+            ActiveQuickRunPreview, QuickRun, QuickRunInput, QuickRunPreview,
+            RecoveredQuickRunPreview,
+        },
         settings::AppSettingsManager,
     },
     utils::{
@@ -35,6 +40,150 @@ use crate::{
 };
 
 const PREVIEW_ID_PREFIX: &str = "preview-";
+const UNSTARTED_PREVIEW_TTL: Duration = Duration::from_secs(600);
+const FINISHED_PREVIEW_TTL: Duration = Duration::from_secs(600);
+const RECOVERED_PREVIEW_TTL: Duration = Duration::from_secs(3600);
+const PREVIEW_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn confirm_preview_job_finished(
+    app: &AppHandle,
+    backend: crate::rclone::backend::types::Backend,
+    job_id: u64,
+    quick_run_id: &str,
+    execute_id: &str,
+) -> bool {
+    if app
+        .try_state::<crate::utils::types::state::RcloneState>()
+        .is_none()
+    {
+        return false;
+    }
+    let transport = RoutingTransport::for_backend(app.clone(), backend);
+    match transport
+        .rpc_with_timeout(
+            crate::rclone::endpoints::job::STATUS,
+            Some(&json!({ "jobid": job_id })),
+            PREVIEW_PROBE_TIMEOUT,
+        )
+        .await
+    {
+        Ok(status) => {
+            let Some(group) = status.get("group").and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            let matches_preview = JobMetadata::from_group(group).is_some_and(|job| {
+                job.execute_id.as_deref() == Some(execute_id)
+                    && starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id)
+            });
+            if matches_preview {
+                status.get("finished").and_then(serde_json::Value::as_bool) == Some(true)
+            } else {
+                status.get("id").and_then(serde_json::Value::as_u64) == Some(job_id)
+                    && status
+                        .get("finished")
+                        .is_some_and(serde_json::Value::is_boolean)
+            }
+        }
+        Err(BackendError::Rpc {
+            status: 500,
+            message,
+            ..
+        }) if message.contains("job not found") => true,
+        Err(_) => false,
+    }
+}
+
+async fn prune_previews(
+    app: &AppHandle,
+    previews: &mut crate::services::flow::quick_run::types::QuickRunPreviews,
+    job_cache: &crate::utils::types::jobs::JobCache,
+) {
+    prune_previews_at(app, previews, job_cache, Instant::now(), chrono::Utc::now()).await;
+}
+
+async fn prune_previews_at(
+    app: &AppHandle,
+    previews: &mut crate::services::flow::quick_run::types::QuickRunPreviews,
+    job_cache: &crate::utils::types::jobs::JobCache,
+    now: Instant,
+    utc_now: chrono::DateTime<chrono::Utc>,
+) {
+    previews.recovered.retain(|_, entry| {
+        now.saturating_duration_since(entry.recovered_at) < RECOVERED_PREVIEW_TTL
+    });
+    let finished_ttl =
+        chrono::Duration::from_std(FINISHED_PREVIEW_TTL).unwrap_or(chrono::Duration::MAX);
+    let mut expired_unstarted = Vec::new();
+    let mut expired_finished = Vec::new();
+    for (execute_id, run) in &previews.active {
+        if !run.start_submitted {
+            if now.saturating_duration_since(run.created_at) >= UNSTARTED_PREVIEW_TTL {
+                expired_unstarted.push(execute_id.clone());
+            }
+            continue;
+        }
+        let Some(job_id) = run.job_id else {
+            // An unconfirmed start may still be running on rclone; never drop it by age.
+            continue;
+        };
+        match job_cache.get_job(job_id).await {
+            Some(job) if job.execute_id.as_deref() == Some(execute_id.as_str()) => {
+                if job.status == JobStatus::Running {
+                    continue;
+                }
+                if !job
+                    .end_time
+                    .is_some_and(|end| utc_now.signed_duration_since(end) >= finished_ttl)
+                {
+                    continue;
+                }
+                if job.status == JobStatus::Completed
+                    || confirm_preview_job_finished(
+                        app,
+                        run.backend.clone(),
+                        job_id,
+                        &run.record.id,
+                        execute_id,
+                    )
+                    .await
+                {
+                    expired_finished.push((execute_id.clone(), run.record.id.clone()));
+                }
+            }
+            _ => {
+                // Absence from JobCache does not prove the job finished on rclone; confirm
+                // against the owning backend snapshot before dropping it.
+                if now.saturating_duration_since(run.created_at) >= FINISHED_PREVIEW_TTL
+                    && confirm_preview_job_finished(
+                        app,
+                        run.backend.clone(),
+                        job_id,
+                        &run.record.id,
+                        execute_id,
+                    )
+                    .await
+                {
+                    expired_finished.push((execute_id.clone(), run.record.id.clone()));
+                }
+            }
+        }
+    }
+    for execute_id in expired_unstarted {
+        previews.active.remove(&execute_id);
+    }
+    for (execute_id, quick_run_id) in expired_finished {
+        previews.active.remove(&execute_id);
+        // Preserve a bounded confirmation so late wizard recovery succeeds even after rclone
+        // drops the finished job from its own history.
+        previews.recovered.insert(
+            execute_id,
+            RecoveredQuickRunPreview {
+                quick_run_id,
+                recovered_at: now,
+            },
+        );
+    }
+}
 
 /// Get all quick runs.
 pub async fn list_quick_runs(app: AppHandle) -> Result<Vec<QuickRun>, String> {
@@ -84,7 +233,9 @@ pub async fn create_quick_run(
             .get_active_for_revision(Some(&preview.backend_name), backend_revision.as_deref())
             .await?;
         let previews = backend_manager.preview_runs_for(&preview.backend_name);
+        let jobs = backend_manager.job_cache_for(&preview.backend_name);
         let mut previews = previews.lock().await;
+        prune_previews(&app, &mut previews, &jobs).await;
         if previews.active.contains_key(&preview.execute_id)
             || previews.recovered.contains_key(&preview.execute_id)
         {
@@ -97,6 +248,8 @@ pub async fn create_quick_run(
                 record: record.clone(),
                 backend,
                 start_submitted: false,
+                job_id: None,
+                created_at: Instant::now(),
             },
         );
         return Ok(QuickRunSaveResult {
@@ -213,18 +366,46 @@ pub async fn delete_quick_run(
     let manager = app.state::<AppSettingsManager>();
     if let Some(preview) = preview {
         let previews = backend_manager.preview_runs_for(&preview.backend_name);
+        let jobs = backend_manager.job_cache_for(&preview.backend_name);
         let mut previews = previews.lock().await;
-        if previews.active.contains_key(&preview.execute_id) {
-            require_preview(&previews.active, &quick_run_id, &preview.execute_id)?;
+        prune_previews(&app, &mut previews, &jobs).await;
+        if let Some(active) = previews.active.get(&preview.execute_id) {
+            if quick_run_id.is_empty() {
+                if active.start_submitted {
+                    return Err(crate::localized_error!("backendErrors.job.startUnconfirmed"));
+                }
+            } else {
+                require_preview(&previews.active, &quick_run_id, &preview.execute_id)?;
+            }
             previews.active.remove(&preview.execute_id);
         }
         return Ok(None);
     }
-    let _selection = backend_manager.switch_lock.lock().await;
-    backend_manager
+    let backend = backend_manager
         .get_active_for_revision(backend_name.as_deref(), backend_revision.as_deref())
         .await?;
+    let launches = backend_manager.quick_run_launches_for(&backend.name);
+    let _deleting = launches.begin_delete(&quick_run_id);
+    launches.wait_for_in_flight(&quick_run_id).await;
+    if backend_name.is_some() {
+        stop_quick_run_on_backend(&app, &backend, &quick_run_id).await?;
+    }
+    let _selection = backend_manager.switch_lock.lock().await;
+    let current = backend_manager.get_active().await;
+    if current.name != backend.name || current.connection_revision != backend.connection_revision {
+        return Err(if backend_revision.is_some() {
+            crate::localized_error!("backendErrors.operations.bisyncTargetChanged")
+        } else {
+            crate::localized_error!(
+                "backendErrors.request.failed",
+                "error" => "Backend selection changed"
+            )
+        });
+    }
     delete_quick_run_by_id(&manager, &quick_run_id)?;
+    if backend_name.is_none() {
+        launches.clear_all_unconfirmed(&quick_run_id);
+    }
     let automation = quick_run_changed(&app, &quick_run_id).await;
     if backend_name.is_some() {
         Ok(automation.err())
@@ -253,7 +434,9 @@ pub async fn start_quick_run(
         return crate::utils::spawn(async move {
             let manager = app.state::<BackendManager>();
             let previews = manager.preview_runs_for(&preview.backend_name);
+            let jobs = manager.job_cache_for(&preview.backend_name);
             let mut previews = previews.lock().await;
+            prune_previews(&app, &mut previews, &jobs).await;
             let active = previews
                 .active
                 .get_mut(&preview.execute_id)
@@ -281,8 +464,12 @@ pub async fn start_quick_run(
                 true,
             )
             .await;
-            if let Err(error) = &result {
-                active.start_submitted = error == &crate::localized_error!("backendErrors.job.startUnconfirmed");
+            match &result {
+                Ok(started) => active.job_id = started.job_id,
+                Err(error) => {
+                    active.start_submitted =
+                        error == &crate::localized_error!("backendErrors.job.startUnconfirmed");
+                }
             }
             result
         })
@@ -291,13 +478,16 @@ pub async fn start_quick_run(
     }
     let manager = app.state::<BackendManager>();
     if let Some(resync) = resync {
-        let (backend, qr) = {
+        let (backend, _launch, qr) = {
             let _selection = manager.switch_lock.lock().await;
             let backend = manager
                 .get_active_checked(Some(&resync.backend_name))
                 .await?;
+            let launch = manager
+                .quick_run_launches_for(&backend.name)
+                .begin_launch(&quick_run_id)?;
             let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
-            (backend, qr)
+            (backend, launch, qr)
         };
         return start_quick_run_snapshot(app, backend, qr, None, execute_id, Some(resync), false)
             .await;
@@ -315,6 +505,10 @@ pub(crate) async fn start_quick_run_on_backend(
     quick_run_id: String,
     execute_id: Option<String>,
 ) -> Result<OperationExecutionResult, String> {
+    let _launch = app
+        .state::<BackendManager>()
+        .quick_run_launches_for(&backend.name)
+        .begin_launch(&quick_run_id)?;
     let qr = crate::services::automation::runtime::quick_run(&app, &quick_run_id)?;
     start_quick_run_snapshot(app, backend, qr, None, execute_id, None, false).await
 }
@@ -339,6 +533,13 @@ pub(crate) async fn start_quick_run_snapshot(
     {
         return Err(invalid_option("preview"));
     }
+    let _launch = (!preview && workflow_run.is_none())
+        .then(|| {
+            app.state::<BackendManager>()
+                .quick_run_launches_for(&backend.name)
+                .begin_launch(&qr.id)
+        })
+        .transpose()?;
     info!("Starting quick run: {}", qr.id);
     let starter = Starter::quick_run(qr.id.clone(), qr.name.clone(), workflow_run);
     let origin = Origin::of_work(None, Some(&starter));
@@ -430,6 +631,7 @@ pub(crate) async fn start_quick_run_snapshot(
     .with_dry_run(dry_run)
     .with_execute_id(Some(execute_id.clone()));
     metadata.resync = resync;
+    metadata.preview = preview;
 
     let job_id = submit_transfer_batch(
         app.clone(),
@@ -456,6 +658,7 @@ pub async fn stop_quick_run(
     backend_name: Option<String>,
     execute_id: Option<String>,
     wait_for_completion: Option<bool>,
+    backend_revision: Option<String>,
 ) -> Result<(), String> {
     let manager = app.state::<BackendManager>();
     let lost = || crate::localized_error!("backendErrors.job.lost");
@@ -465,7 +668,11 @@ pub async fn stop_quick_run(
         return Err(lost());
     }
     if let Some(jobid) = job_id {
-        let backend = if let Some(name) = backend_name {
+        let backend = if let Some(revision) = backend_revision.as_deref() {
+            manager
+                .get_active_for_revision(backend_name.as_deref(), Some(revision))
+                .await?
+        } else if let Some(name) = backend_name {
             manager.get(&name).await.ok_or_else(lost)?
         } else {
             let mut owner = None;
@@ -520,16 +727,28 @@ pub async fn stop_quick_run(
             None
         };
         let jobs = manager.job_cache_for(&backend.name);
-        let job = jobs
-            .get_job(jobid)
-            .await
-            .filter(|job| {
-                starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
-                    && execute_id
-                        .as_deref()
-                        .is_none_or(|id| job.execute_id.as_deref() == Some(id))
-            })
-            .ok_or_else(lost)?;
+        let Some(job) = jobs.get_job(jobid).await.filter(|job| {
+            starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str())
+                && execute_id
+                    .as_deref()
+                    .is_none_or(|id| job.execute_id.as_deref() == Some(id))
+        }) else {
+            if let Some(execution) = completion
+                && quick_run_id.starts_with(PREVIEW_ID_PREFIX)
+            {
+                return recover_quick_run_preview(
+                    app,
+                    quick_run_id,
+                    QuickRunPreview {
+                        backend_name: backend.name,
+                        execute_id: execution.to_owned(),
+                    },
+                )
+                .await
+                .map(|_| ());
+            }
+            return Err(lost());
+        };
         if let Some(execution) = completion {
             let transport = RoutingTransport::for_backend(app, backend);
             // The daemon can reuse a job ID after a restart. The execution group is unique.
@@ -565,61 +784,121 @@ pub async fn stop_quick_run(
     let mut stopped_any = false;
     // The preset can be edited or deleted after starting. Its live resources,
     // rather than today's definition or UI selection, identify what to stop.
-    let names = match backend_name {
-        Some(name) => vec![name],
-        None => manager
-            .list_all()
-            .await
-            .into_iter()
-            .map(|info| info.name)
-            .collect(),
-    };
-    for name in names {
-        let Some(backend) = manager.get(&name).await else {
-            continue;
+    let backends = if let Some(revision) = backend_revision.as_deref() {
+        vec![
+            manager
+                .get_active_for_revision(backend_name.as_deref(), Some(revision))
+                .await?,
+        ]
+    } else {
+        let names = match backend_name {
+            Some(name) => vec![name],
+            None => manager
+                .list_all()
+                .await
+                .into_iter()
+                .map(|info| info.name)
+                .collect(),
         };
-        let cache = manager.remote_cache_for(&backend.name);
-        for mount in cache.get_mounted_remotes().await {
-            if starter::quick_run_id(mount.starter.as_ref()) == Some(quick_run_id.as_str()) {
-                crate::rclone::commands::mount::unmount_remote_on_backend(
-                    app.clone(),
-                    backend.clone(),
-                    mount.mount_point,
-                    mount.fs,
-                )
-                .await?;
-                stopped_any = true;
+        let mut backends = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(backend) = manager.get(&name).await {
+                backends.push(backend);
             }
         }
-        for serve in cache.get_serves().await {
-            if starter::quick_run_id(serve.starter.as_ref()) == Some(quick_run_id.as_str()) {
-                let remote = serve
-                    .params
-                    .get("fs")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                crate::rclone::commands::serve::stop_serve_on_backend(
-                    app.clone(),
-                    backend.clone(),
-                    serve.id,
-                    remote,
-                )
-                .await?;
-                stopped_any = true;
-            }
-        }
-        for job in manager.job_cache_for(&backend.name).get_active_jobs().await {
-            if starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id.as_str()) {
-                stop_job_on_backend(app.clone(), backend.clone(), job.jobid).await?;
-                stopped_any = true;
-            }
+        backends
+    };
+    for backend in backends {
+        if stop_quick_run_on_backend(&app, &backend, &quick_run_id).await? {
+            stopped_any = true;
         }
     }
     if !stopped_any {
         warn!("No running resources found for quick run '{quick_run_id}'");
     }
     Ok(())
+}
+
+async fn stop_quick_run_on_backend(
+    app: &AppHandle,
+    backend: &crate::rclone::backend::types::Backend,
+    quick_run_id: &str,
+) -> Result<bool, String> {
+    let manager = app.state::<BackendManager>();
+    let mut stopped_any = false;
+    let cache = manager.remote_cache_for(&backend.name);
+    for mount in cache.get_mounted_remotes().await {
+        if starter::quick_run_id(mount.starter.as_ref()) == Some(quick_run_id) {
+            crate::rclone::commands::mount::unmount_remote_on_backend(
+                app.clone(),
+                backend.clone(),
+                mount.mount_point,
+                mount.fs,
+            )
+            .await?;
+            stopped_any = true;
+        }
+    }
+    for serve in cache.get_serves().await {
+        if starter::quick_run_id(serve.starter.as_ref()) == Some(quick_run_id) {
+            let remote = serve
+                .params
+                .get("fs")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            crate::rclone::commands::serve::stop_serve_on_backend(
+                app.clone(),
+                backend.clone(),
+                serve.id,
+                remote,
+            )
+            .await?;
+            stopped_any = true;
+        }
+    }
+    for job in manager.job_cache_for(&backend.name).get_active_jobs().await {
+        if starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id) {
+            stop_job_on_backend(app.clone(), backend.clone(), job.jobid).await?;
+            stopped_any = true;
+        }
+    }
+    let launches = manager.quick_run_launches_for(&backend.name);
+    let unconfirmed = launches.unconfirmed_for(quick_run_id);
+    if !unconfirmed.is_empty() {
+        let transport = RoutingTransport::for_backend(app.clone(), backend.clone());
+        let outcome = stop_matching_rclone_executions(transport.as_ref(), |job| {
+            starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id)
+                && job
+                    .execute_id
+                    .as_deref()
+                    .is_some_and(|id| unconfirmed.contains(id))
+        })
+        .await?;
+        let mut resolved = outcome.resolved;
+        for job in manager.job_cache_for(&backend.name).get_jobs().await {
+            if starter::quick_run_id(job.starter.as_ref()) == Some(quick_run_id)
+                && job.status == JobStatus::Completed
+                && let Some(exec) = job.execute_id
+                && unconfirmed.contains(&exec)
+            {
+                resolved.insert(exec);
+            }
+        }
+        if !resolved.is_empty() {
+            for exec in &resolved {
+                launches.record_confirmed_stop(quick_run_id, exec);
+            }
+            stopped_any = true;
+        }
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
+        if unconfirmed.iter().any(|exec| !resolved.contains(exec)) {
+            return Err(crate::localized_error!("backendErrors.job.lost"));
+        }
+    }
+    Ok(stopped_any)
 }
 
 /// Resolves a lost preview start response against the owning rclone. Under the start lock,
@@ -631,10 +910,12 @@ pub async fn recover_quick_run_preview(
 ) -> Result<Option<String>, String> {
     let manager = app.state::<BackendManager>();
     let previews = manager.preview_runs_for(&preview.backend_name);
+    let jobs = manager.job_cache_for(&preview.backend_name);
     let mut previews = previews.lock().await;
+    prune_previews(&app, &mut previews, &jobs).await;
     let lost = || crate::localized_error!("backendErrors.job.lost");
     if let Some(recovered) = previews.recovered.get(&preview.execute_id) {
-        return if recovered == &quick_run_id {
+        return if recovered.quick_run_id == quick_run_id {
             Ok(None)
         } else {
             Err(lost())
@@ -649,7 +930,10 @@ pub async fn recover_quick_run_preview(
                 .active
                 .values()
                 .any(|run| run.record.id == quick_run_id)
-            || previews.recovered.values().any(|id| id == &quick_run_id)
+            || previews
+                .recovered
+                .values()
+                .any(|entry| entry.quick_run_id == quick_run_id)
         {
             return Err(lost());
         }
@@ -667,7 +951,13 @@ pub async fn recover_quick_run_preview(
         }
     }
     previews.active.remove(&preview.execute_id);
-    previews.recovered.insert(preview.execute_id, quick_run_id);
+    previews.recovered.insert(
+        preview.execute_id,
+        RecoveredQuickRunPreview {
+            quick_run_id,
+            recovered_at: Instant::now(),
+        },
+    );
     Ok(None)
 }
 
@@ -803,6 +1093,7 @@ mod tests {
             Some("Local".into()),
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -850,6 +1141,7 @@ mod tests {
                     Some(7),
                     Some("NAS".into()),
                     Some(execute_id.into()),
+                    None,
                     None,
                 )
             };
@@ -929,20 +1221,22 @@ mod tests {
                         name.eq_ignore_ascii_case("content-length")
                             .then(|| value.trim().parse::<usize>().unwrap())
                     })
-                    .unwrap();
+                    .unwrap_or(0);
                 break (index + 4, length);
             }
         };
         while request.len() < body_start + content_length {
             assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
         }
-        assert_eq!(
+        let body = if content_length == 0 {
+            json!({})
+        } else {
             serde_json::from_slice::<serde_json::Value>(
-                &request[body_start..body_start + content_length]
+                &request[body_start..body_start + content_length],
             )
-            .unwrap(),
-            params,
-        );
+            .unwrap()
+        };
+        assert_eq!(body, params);
         let reply = reply.to_string();
         stream.write_all(format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -1035,6 +1329,7 @@ mod tests {
                 Some(backend.name),
                 original.execute_id,
                 Some(true),
+                None,
             )
             .await
             .unwrap();
@@ -1107,6 +1402,7 @@ mod tests {
                     Some("NAS".into()),
                     Some("exec-preview".into()),
                     Some(true),
+                    None,
                 )
             };
             stop().await.unwrap();
@@ -1452,5 +1748,1898 @@ mod tests {
         let all = get_all_quick_runs(&manager).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, "valid");
+    }
+
+    #[tokio::test]
+    async fn stop_quick_run_with_revision_stops_followup_job_only_on_matching_backend() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_a =
+            Backend::new_remote("Primary", "127.0.0.1", listener_a.local_addr().unwrap().port());
+        let backend_b =
+            Backend::new_remote("Other", "127.0.0.1", listener_b.local_addr().unwrap().port());
+        let directory = TempDir::new().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("stop-revision-test", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend_a, CopySources::default())
+            .await
+            .unwrap();
+        manager
+            .add(&settings, backend_b, CopySources::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "Primary").await.unwrap();
+
+        let primary_jobs = manager.job_cache_for("Primary");
+        let other_jobs = manager.job_cache_for("Other");
+        let first_meta = JobMetadata::new("drive", JobType::Bisync, vec!["/a".into()], "drive:a")
+            .with_starter(Some(Starter::quick_run("qr-bisync", "TwoWay", None)))
+            .with_execute_id(Some("exec-1".into()));
+        primary_jobs
+            .create_job(1, first_meta, "Primary".into(), None)
+            .await;
+        primary_jobs.complete_job(1, true, None).await.unwrap();
+
+        let followup_meta =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/a".into()], "drive:a")
+                .with_starter(Some(Starter::quick_run("qr-bisync", "TwoWay", None)))
+                .with_execute_id(Some("exec-2".into()));
+        primary_jobs
+            .create_job(2, followup_meta.clone(), "Primary".into(), None)
+            .await;
+        other_jobs
+            .create_job(9, followup_meta, "Other".into(), None)
+            .await;
+
+        let primary_rev = manager.get("Primary").await.unwrap().connection_revision;
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let mismatch = stop_quick_run(
+            app.clone(),
+            "qr-bisync".into(),
+            None,
+            Some("Primary".into()),
+            None,
+            None,
+            Some("stale-revision".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mismatch,
+            crate::localized_error!("backendErrors.operations.bisyncTargetChanged")
+        );
+        assert_eq!(primary_jobs.get_job(2).await.unwrap().status, JobStatus::Running);
+        assert_eq!(other_jobs.get_job(9).await.unwrap().status, JobStatus::Running);
+
+        app.state::<BackendManager>()
+            .switch_to(app.state::<AppSettingsManager>().inner(), "Other")
+            .await
+            .unwrap();
+        let wrong_active = stop_quick_run(
+            app.clone(),
+            "qr-bisync".into(),
+            None,
+            Some("Primary".into()),
+            None,
+            None,
+            Some(primary_rev.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            wrong_active,
+            crate::localized_error!("backendErrors.operations.bisyncTargetChanged")
+        );
+        assert_eq!(other_jobs.get_job(9).await.unwrap().status, JobStatus::Running);
+
+        app.state::<BackendManager>()
+            .switch_to(app.state::<AppSettingsManager>().inner(), "Primary")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(
+                stop_quick_run(
+                    app.clone(),
+                    "qr-bisync".into(),
+                    None,
+                    Some("Primary".into()),
+                    None,
+                    None,
+                    Some(primary_rev),
+                ),
+                reply_to_rc(
+                    &listener_a,
+                    "/job/stop",
+                    json!({"jobid": 2}),
+                    "200 OK",
+                    json!({}),
+                ),
+            );
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(primary_jobs.get_job(2).await.unwrap().status, JobStatus::Stopped);
+        assert_eq!(other_jobs.get_job(9).await.unwrap().status, JobStatus::Running);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener_b.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_preview_creation_can_be_cleaned_up_by_execute_id_and_pruned_on_ttl() {
+        let (_directory, settings) = test_manager();
+        let manager = BackendManager::new();
+        let backend_rev = manager.get_active().await.connection_revision;
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+
+        let input = QuickRunInput {
+            id: None,
+            name: "Preview".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({
+                "rclone": {"path1": "/local", "path2": "drive:folder", "dry_run": true}
+            }),
+        };
+        let preview = QuickRunPreview {
+            backend_name: "Local".into(),
+            execute_id: "preview-lost-save".into(),
+        };
+        let created = create_quick_run(
+            app.clone(),
+            input.clone(),
+            Some("Local".into()),
+            Some(true),
+            Some(preview.clone()),
+            Some(backend_rev.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(created.quick_run.id.starts_with(PREVIEW_ID_PREFIX));
+
+        let previews = app.state::<BackendManager>().preview_runs_for("Local");
+        assert!(previews.lock().await.active.contains_key(&preview.execute_id));
+
+        // Client lost the create response and does not know `created.quick_run.id`.
+        delete_quick_run(
+            app.clone(),
+            String::new(),
+            Some("Local".into()),
+            Some(preview.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!previews.lock().await.active.contains_key(&preview.execute_id));
+
+        // Repeated cleanup is idempotent.
+        delete_quick_run(
+            app.clone(),
+            String::new(),
+            Some("Local".into()),
+            Some(preview.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Once start has been submitted, empty-ID deletion must not bypass recovery.
+        let started_preview = QuickRunPreview {
+            backend_name: "Local".into(),
+            execute_id: "preview-started".into(),
+        };
+        create_quick_run(
+            app.clone(),
+            input.clone(),
+            Some("Local".into()),
+            Some(true),
+            Some(started_preview.clone()),
+            Some(backend_rev.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        previews
+            .lock()
+            .await
+            .active
+            .get_mut(&started_preview.execute_id)
+            .unwrap()
+            .start_submitted = true;
+        let err = delete_quick_run(
+            app.clone(),
+            String::new(),
+            Some("Local".into()),
+            Some(started_preview.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, crate::localized_error!("backendErrors.job.startUnconfirmed"));
+        assert!(
+            previews
+                .lock()
+                .await
+                .active
+                .contains_key(&started_preview.execute_id)
+        );
+
+        // Stale unstarted previews expire; unconfirmed and running jobs remain; finished previews
+        // and old recovery confirmations expire after their TTL.
+        let stale_preview = QuickRunPreview {
+            backend_name: "Local".into(),
+            execute_id: "preview-stale".into(),
+        };
+        let running_preview = QuickRunPreview {
+            backend_name: "Local".into(),
+            execute_id: "preview-running".into(),
+        };
+        let finished_preview = QuickRunPreview {
+            backend_name: "Local".into(),
+            execute_id: "preview-finished".into(),
+        };
+        for preview in [&stale_preview, &running_preview, &finished_preview] {
+            create_quick_run(
+                app.clone(),
+                input.clone(),
+                Some("Local".into()),
+                Some(true),
+                Some(preview.clone()),
+                Some(backend_rev.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let jobs = app.state::<BackendManager>().job_cache_for("Local");
+        let running_meta =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:folder")
+                .with_starter(Some(Starter::quick_run("preview-r", "Preview", None)))
+                .with_execute_id(Some(running_preview.execute_id.clone()));
+        jobs.create_job(10, running_meta, "Local".into(), None).await;
+        let finished_meta =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:folder")
+                .with_starter(Some(Starter::quick_run("preview-f", "Preview", None)))
+                .with_execute_id(Some(finished_preview.execute_id.clone()));
+        jobs.create_job(11, finished_meta, "Local".into(), None)
+            .await;
+        jobs.complete_job(11, true, None).await.unwrap();
+        {
+            let mut guard = previews.lock().await;
+            let running = guard.active.get_mut(&running_preview.execute_id).unwrap();
+            running.start_submitted = true;
+            running.job_id = Some(10);
+            let finished = guard.active.get_mut(&finished_preview.execute_id).unwrap();
+            finished.start_submitted = true;
+            finished.job_id = Some(11);
+            guard.recovered.insert(
+                "preview-recovered".into(),
+                RecoveredQuickRunPreview {
+                    quick_run_id: "preview-old".into(),
+                    recovered_at: Instant::now(),
+                },
+            );
+
+            let after_unstarted = Instant::now() + UNSTARTED_PREVIEW_TTL + Duration::from_secs(1);
+            let after_finished = chrono::Utc::now()
+                + chrono::Duration::from_std(FINISHED_PREVIEW_TTL + Duration::from_secs(1))
+                    .unwrap();
+            prune_previews_at(&app, &mut guard, &jobs, after_unstarted, after_finished).await;
+            assert!(!guard.active.contains_key(&stale_preview.execute_id));
+            assert!(!guard.active.contains_key(&finished_preview.execute_id));
+            assert!(!guard.recovered.contains_key(&stale_preview.execute_id));
+            assert!(guard.recovered.contains_key(&finished_preview.execute_id));
+            assert!(guard.active.contains_key(&started_preview.execute_id));
+            assert!(guard.active.contains_key(&running_preview.execute_id));
+            assert!(guard.recovered.contains_key("preview-recovered"));
+
+            let after_recovered = Instant::now() + RECOVERED_PREVIEW_TTL + Duration::from_secs(1);
+            prune_previews_at(&app, &mut guard, &jobs, after_recovered, after_finished).await;
+            assert!(!guard.recovered.contains_key("preview-recovered"));
+            assert!(guard.recovered.contains_key(&finished_preview.execute_id));
+            assert!(guard.active.contains_key(&started_preview.execute_id));
+            assert!(guard.active.contains_key(&running_preview.execute_id));
+
+            let after_finished_recovered =
+                after_unstarted + RECOVERED_PREVIEW_TTL + Duration::from_secs(1);
+            prune_previews_at(
+                &app,
+                &mut guard,
+                &jobs,
+                after_finished_recovered,
+                after_finished,
+            )
+            .await;
+            assert!(!guard.recovered.contains_key(&finished_preview.execute_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_quick_run_coordinates_with_in_flight_launches_before_job_registration() {
+        use crate::rclone::backend::runtime::RuntimeInfo;
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+        use tokio::sync::oneshot;
+
+        async fn read_request_path(stream: &mut tokio::net::TcpStream) -> String {
+            let mut request = Vec::new();
+            let (body_start, content_length, path) = loop {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index]);
+                    let path = headers
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_owned();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (index + 4, length, path);
+                }
+            };
+            while request.len() < body_start + content_length {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            path
+        }
+
+        async fn write_ok(mut stream: tokio::net::TcpStream, body: serde_json::Value) {
+            let reply = body.to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        for pause_at in ["stat", "batch"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = Backend::new_remote(
+                "Fixture",
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+            );
+            let directory = TempDir::new().unwrap();
+            let settings: AppSettingsManager =
+                rcman::SettingsManager::builder("undo-race", "1.0.0")
+                    .with_config_dir(directory.path())
+                    .with_schema::<AppSettings>()
+                    .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("backend").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                    )
+                    .build()
+                    .unwrap();
+            let manager = BackendManager::new();
+            manager
+                .add(&settings, backend.clone(), CopySources::default())
+                .await
+                .unwrap();
+            manager.switch_to(&settings, "Fixture").await.unwrap();
+            manager
+                .set_runtime_info(
+                    "Fixture",
+                    RuntimeInfo {
+                        os: Some("linux".into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let rev = manager.get_active().await.connection_revision;
+            let qr = QuickRun {
+                id: "qr-race".into(),
+                name: "TwoWay".into(),
+                description: None,
+                operation_type: OperationType::Bisync,
+                remote_name: "drive".into(),
+                config: json!({
+                    "app": {},
+                    "rclone": { "path1": "drive:folder", "path2": "/target" }
+                }),
+            };
+            settings
+                .sub_settings(SUB_QUICK_RUNS)
+                .unwrap()
+                .set(&qr.id, &qr)
+                .unwrap();
+            let app = AppHandle::default();
+            app.manage(settings);
+            app.manage(manager);
+            app.manage(AutomationsCache::new());
+            app.manage(RuntimeTasks::default());
+            app.manage(AutomationScheduler::new());
+            app.manage(WatcherManager::new());
+            app.manage(RcloneState::new(
+                reqwest::Client::new(),
+                Arc::new(RoutingTransport::new(app.clone())),
+            ));
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let server = crate::utils::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(read_request_path(&mut stream).await, "/operations/stat");
+                if pause_at == "stat" {
+                    entered_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    write_ok(stream, json!({"item": {"IsDir": true}})).await;
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                            .await
+                            .is_err(),
+                        "launch must abort before submitting job/batch when deleting"
+                    );
+                    return;
+                }
+                write_ok(stream, json!({"item": {"IsDir": true}})).await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(read_request_path(&mut stream).await, "/job/batch");
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                write_ok(stream, json!({"jobid": 42})).await;
+
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    match read_request_path(&mut stream).await.as_str() {
+                        "/job/stop" => {
+                            write_ok(stream, json!({})).await;
+                            break;
+                        }
+                        "/job/batch" => {
+                            write_ok(
+                                stream,
+                                json!({"results": [{"finished": false}, {}, {"transferred": []}]}),
+                            )
+                            .await;
+                        }
+                        other => panic!("Unexpected RPC during Undo race: {other}"),
+                    }
+                }
+            });
+
+            let launch = crate::utils::spawn(start_quick_run_on_backend(
+                app.clone(),
+                backend,
+                "qr-race".into(),
+                None,
+            ));
+            entered_rx.await.unwrap();
+
+            let deletion = crate::utils::spawn(delete_quick_run(
+                app.clone(),
+                "qr-race".into(),
+                Some("Fixture".into()),
+                None,
+                Some(rev),
+            ));
+            let launches = app
+                .state::<BackendManager>()
+                .quick_run_launches_for("Fixture");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !launches.is_deleting("qr-race") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            release_tx.send(()).unwrap();
+            let (launch_res, delete_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(launch, deletion)
+            })
+            .await
+            .unwrap();
+            delete_res.unwrap().unwrap();
+            if pause_at == "stat" {
+                assert!(launch_res.unwrap().is_err());
+                assert!(
+                    app.state::<BackendManager>()
+                        .job_cache_for("Fixture")
+                        .get_active_jobs()
+                        .await
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(launch_res.unwrap().unwrap().job_id, Some(42));
+                assert!(
+                    app.state::<BackendManager>()
+                        .job_cache_for("Fixture")
+                        .get_active_jobs()
+                        .await
+                        .is_empty()
+                );
+                assert_eq!(
+                    app.state::<BackendManager>()
+                        .job_cache_for("Fixture")
+                        .get_job(42)
+                        .await
+                        .unwrap()
+                        .status,
+                    JobStatus::Stopped
+                );
+            }
+            assert!(
+                get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-race")
+                    .unwrap()
+                    .is_none()
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_quick_run_rejects_backend_switch_during_wait_without_explicit_backend() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+
+        let directory = TempDir::new().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("delete-switch-test", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let manager = BackendManager::new();
+        let primary = Backend::new_remote("Primary", "127.0.0.1", 55721);
+        let secondary = Backend::new_remote("Secondary", "127.0.0.1", 55722);
+        manager
+            .add(&settings, primary, CopySources::default())
+            .await
+            .unwrap();
+        manager
+            .add(&settings, secondary, CopySources::default())
+            .await
+            .unwrap();
+        let qr = QuickRun {
+            id: "qr-shared".into(),
+            name: "Shared".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({
+                "app": {},
+                "rclone": { "path1": "drive:folder", "path2": "/target" }
+            }),
+        };
+        for name in ["Primary", "Secondary"] {
+            manager.switch_to(&settings, name).await.unwrap();
+            settings
+                .sub_settings(SUB_QUICK_RUNS)
+                .unwrap()
+                .set(&qr.id, &qr)
+                .unwrap();
+        }
+        manager.switch_to(&settings, "Primary").await.unwrap();
+
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(AutomationsCache::new());
+        app.manage(RuntimeTasks::default());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+
+        let launches = app
+            .state::<BackendManager>()
+            .quick_run_launches_for("Primary");
+        let in_flight = launches.begin_launch("qr-shared").unwrap();
+
+        // Ordinary Flow delete passes neither backend_name nor backend_revision.
+        let deletion = crate::utils::spawn(delete_quick_run(
+            app.clone(),
+            "qr-shared".into(),
+            None,
+            None,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !launches.is_deleting("qr-shared") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        app.state::<BackendManager>()
+            .switch_to(app.state::<AppSettingsManager>().inner(), "Secondary")
+            .await
+            .unwrap();
+        drop(in_flight);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), deletion)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("Backend selection changed"), "{err}");
+
+        // Both backends keep their Quick Run with the shared ID.
+        assert!(
+            get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-shared")
+                .unwrap()
+                .is_some()
+        );
+        app.state::<BackendManager>()
+            .switch_to(app.state::<AppSettingsManager>().inner(), "Primary")
+            .await
+            .unwrap();
+        assert!(
+            get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-shared")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_quick_run_resolves_unconfirmed_in_flight_launch_against_rclone() {
+        use crate::rclone::backend::runtime::RuntimeInfo;
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+        use tokio::sync::oneshot;
+
+        async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+            let mut request = Vec::new();
+            let (body_start, content_length, path) = loop {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index]);
+                    let path = headers
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_owned();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (index + 4, length, path);
+                }
+            };
+            while request.len() < body_start + content_length {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let body = if content_length == 0 {
+                json!({})
+            } else {
+                serde_json::from_slice(&request[body_start..body_start + content_length]).unwrap()
+            };
+            (path, body)
+        }
+
+        async fn write_ok(mut stream: tokio::net::TcpStream, body: serde_json::Value) {
+            let reply = body.to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        for scenario in [
+            "unreachable",
+            "empty-list",
+            "unrelated-job",
+            "partial-match",
+            "all-confirmed",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = Backend::new_remote(
+                "Fixture",
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+            );
+            let directory = TempDir::new().unwrap();
+            let settings: AppSettingsManager =
+                rcman::SettingsManager::builder("unconfirmed-launch-undo", "1.0.0")
+                    .with_config_dir(directory.path())
+                    .with_schema::<AppSettings>()
+                    .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("backend").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                    )
+                    .build()
+                    .unwrap();
+            let manager = BackendManager::new();
+            manager
+                .add(&settings, backend.clone(), CopySources::default())
+                .await
+                .unwrap();
+            manager.switch_to(&settings, "Fixture").await.unwrap();
+            manager
+                .set_runtime_info(
+                    "Fixture",
+                    RuntimeInfo {
+                        os: Some("linux".into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let rev = manager.get_active().await.connection_revision;
+            let qr = QuickRun {
+                id: "qr-lost".into(),
+                name: "TwoWay".into(),
+                description: None,
+                operation_type: OperationType::Bisync,
+                remote_name: "drive".into(),
+                config: json!({
+                    "app": {},
+                    "rclone": { "path1": "drive:folder", "path2": "/target" }
+                }),
+            };
+            settings
+                .sub_settings(SUB_QUICK_RUNS)
+                .unwrap()
+                .set(&qr.id, &qr)
+                .unwrap();
+            let app = AppHandle::default();
+            app.manage(settings);
+            app.manage(manager);
+            app.manage(AutomationsCache::new());
+            app.manage(RuntimeTasks::default());
+            app.manage(AutomationScheduler::new());
+            app.manage(WatcherManager::new());
+            app.manage(RcloneState::new(
+                reqwest::Client::new(),
+                Arc::new(RoutingTransport::new(app.clone())),
+            ));
+
+            if scenario == "partial-match" {
+                app.state::<BackendManager>()
+                    .quick_run_launches_for("Fixture")
+                    .record_unconfirmed("qr-lost", "exec-still-unknown");
+            }
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let server = crate::utils::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, _) = read_request(&mut stream).await;
+                assert_eq!(path, "/operations/stat");
+                write_ok(stream, json!({"item": {"IsDir": true}})).await;
+
+                // Accept job/batch, wait for deletion to begin, then drop the TCP connection
+                // without replying so rclone has started job 42 while JobCache never saw it.
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, body) = read_request(&mut stream).await;
+                assert_eq!(path, "/job/batch");
+                let group = body["_group"].as_str().unwrap().to_owned();
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                drop(stream);
+
+                match scenario {
+                    "unreachable" => {
+                        drop(listener);
+                        return;
+                    }
+                    "empty-list" => {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let (path, _) = read_request(&mut stream).await;
+                        assert_eq!(path, "/job/list");
+                        write_ok(stream, json!({"executeId": "eng-1", "jobids": []})).await;
+                        return;
+                    }
+                    "unrelated-job" => {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let (path, _) = read_request(&mut stream).await;
+                        assert_eq!(path, "/job/list");
+                        write_ok(stream, json!({"executeId": "eng-1", "jobids": [99]})).await;
+
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let (path, _) = read_request(&mut stream).await;
+                        assert_eq!(path, "/job/batch");
+                        let unrelated_group = group.replace("exec-lost", "exec-unrelated");
+                        write_ok(
+                            stream,
+                            json!({
+                                "results": [{
+                                    "id": 99,
+                                    "executeId": "eng-1",
+                                    "group": unrelated_group,
+                                    "finished": false
+                                }]
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                    "partial-match" | "all-confirmed" => {}
+                    _ => unreachable!(),
+                }
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, _) = read_request(&mut stream).await;
+                assert_eq!(path, "/job/list");
+                write_ok(stream, json!({"executeId": "eng-1", "jobids": [42]})).await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, _) = read_request(&mut stream).await;
+                assert_eq!(path, "/job/batch");
+                write_ok(
+                    stream,
+                    json!({
+                        "results": [{
+                            "id": 42,
+                            "executeId": "eng-1",
+                            "group": group,
+                            "finished": false
+                        }]
+                    }),
+                )
+                .await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, body) = read_request(&mut stream).await;
+                assert_eq!(path, "/job/stopgroup");
+                assert_eq!(body["group"], group);
+                write_ok(stream, json!({})).await;
+
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, body) = read_request(&mut stream).await;
+                assert_eq!(path, "/job/status");
+                assert_eq!(body["jobid"], 42);
+                write_ok(
+                    stream,
+                    json!({
+                        "id": 42,
+                        "executeId": "eng-1",
+                        "group": group,
+                        "finished": true
+                    }),
+                )
+                .await;
+            });
+
+            let launch = crate::utils::spawn(start_quick_run_on_backend(
+                app.clone(),
+                backend,
+                "qr-lost".into(),
+                Some("exec-lost".into()),
+            ));
+            entered_rx.await.unwrap();
+
+            let deletion = crate::utils::spawn(delete_quick_run(
+                app.clone(),
+                "qr-lost".into(),
+                Some("Fixture".into()),
+                None,
+                Some(rev),
+            ));
+            let launches = app
+                .state::<BackendManager>()
+                .quick_run_launches_for("Fixture");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !launches.is_deleting("qr-lost") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            release_tx.send(()).unwrap();
+            let (launch_res, delete_res) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(launch, deletion)
+            })
+            .await
+            .unwrap();
+            assert!(launch_res.unwrap().is_err());
+
+            if scenario == "all-confirmed" {
+                delete_res.unwrap().unwrap();
+                assert!(
+                    get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-lost")
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(launches.unconfirmed_for("qr-lost").is_empty());
+            } else {
+                assert_eq!(
+                    delete_res.unwrap().unwrap_err(),
+                    crate::localized_error!("backendErrors.job.lost"),
+                    "{scenario}"
+                );
+                assert!(
+                    get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-lost")
+                        .unwrap()
+                        .is_some(),
+                    "{scenario}"
+                );
+                let remaining = launches.unconfirmed_for("qr-lost");
+                if scenario == "partial-match" {
+                    assert!(!remaining.contains("exec-lost"));
+                    assert!(remaining.contains("exec-still-unknown"));
+                } else {
+                    assert!(remaining.contains("exec-lost"), "{scenario}");
+                }
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_previews_preserves_cache_deleted_or_unconfirmed_live_job_for_targeted_stop() {
+        let original_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replacement_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let original_backend = Backend::new_remote(
+            "Fixture",
+            "127.0.0.1",
+            original_listener.local_addr().unwrap().port(),
+        );
+        let directory = TempDir::new().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("preview-evicted-test", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, original_backend.clone(), CopySources::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "Fixture").await.unwrap();
+        let backend_rev = manager.get_active().await.connection_revision;
+
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let input = QuickRunInput {
+            id: None,
+            name: "Preview".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({
+                "rclone": {"path1": "/local", "path2": "drive:folder", "dry_run": true}
+            }),
+        };
+        let evicted_preview = QuickRunPreview {
+            backend_name: "Fixture".into(),
+            execute_id: "preview-evicted".into(),
+        };
+        let failed_preview = QuickRunPreview {
+            backend_name: "Fixture".into(),
+            execute_id: "preview-failed-live".into(),
+        };
+        let created_evicted = create_quick_run(
+            app.clone(),
+            input.clone(),
+            Some("Fixture".into()),
+            Some(true),
+            Some(evicted_preview.clone()),
+            Some(backend_rev.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        let created_failed = create_quick_run(
+            app.clone(),
+            input,
+            Some("Fixture".into()),
+            Some(true),
+            Some(failed_preview.clone()),
+            Some(backend_rev),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let jobs = app.state::<BackendManager>().job_cache_for("Fixture");
+        let mut evicted_meta =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:folder")
+                .with_starter(Some(Starter::quick_run(
+                    created_evicted.quick_run.id.clone(),
+                    "Preview",
+                    None,
+                )))
+                .with_execute_id(Some(evicted_preview.execute_id.clone()));
+        evicted_meta.prepare_execution();
+        let evicted_group = evicted_meta.group_name();
+        jobs.create_job(10, evicted_meta, "Fixture".into(), None)
+            .await;
+
+        let mut failed_meta =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:folder")
+                .with_starter(Some(Starter::quick_run(
+                    created_failed.quick_run.id.clone(),
+                    "Preview",
+                    None,
+                )))
+                .with_execute_id(Some(failed_preview.execute_id.clone()));
+        failed_meta.prepare_execution();
+        let failed_group = failed_meta.group_name();
+        jobs.create_job(12, failed_meta, "Fixture".into(), None)
+            .await;
+        // Simulate a monitoring failure while rclone is still running the job.
+        jobs.complete_job(12, false, Some("monitoringFailed".into()))
+            .await
+            .unwrap();
+        // Simulate deleting a still-running job from JobCache.
+        jobs.delete_job(10, None).await.unwrap();
+
+        let previews = app.state::<BackendManager>().preview_runs_for("Fixture");
+        {
+            let mut guard = previews.lock().await;
+            let evicted = guard.active.get_mut(&evicted_preview.execute_id).unwrap();
+            evicted.start_submitted = true;
+            evicted.job_id = Some(10);
+            let failed = guard.active.get_mut(&failed_preview.execute_id).unwrap();
+            failed.start_submitted = true;
+            failed.job_id = Some(12);
+        }
+
+        // Point the backend configuration at a different server so stopping must use the
+        // original connection snapshot preserved inside `previews.active`.
+        app.state::<BackendManager>()
+            .update(
+                "Fixture",
+                Backend {
+                    port: replacement_listener.local_addr().unwrap().port(),
+                    ..original_backend
+                },
+            )
+            .await
+            .unwrap();
+
+        let evicted_group_server = evicted_group.clone();
+        let failed_group_server = failed_group.clone();
+        let server = crate::utils::spawn(async move {
+            // 1. Two status probes from `prune_previews_at` (HashMap order is arbitrary).
+            for _ in 0..2 {
+                let (mut stream, _) = original_listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let (body_start, content_length) = loop {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                    if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..index]);
+                        assert_eq!(headers.split_whitespace().nth(1), Some("/job/status"));
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (index + 4, length);
+                    }
+                };
+                while request.len() < body_start + content_length {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request[body_start..body_start + content_length])
+                        .unwrap();
+                let reply = match body["jobid"].as_u64() {
+                    Some(10) => json!({
+                        "id": 10,
+                        "group": evicted_group_server,
+                        "finished": false
+                    }),
+                    Some(12) => json!({
+                        "id": 12,
+                        "group": failed_group_server,
+                        "finished": false
+                    }),
+                    other => panic!("Unexpected jobid probe: {other:?}"),
+                }
+                .to_string();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // 2. Targeted stop of the cache-deleted preview via its preserved backend snapshot.
+            reply_to_rc(
+                &original_listener,
+                "/job/list",
+                json!({}),
+                "200 OK",
+                json!({"executeId": "eng-1", "jobids": [10]}),
+            )
+            .await;
+            reply_to_rc(
+                &original_listener,
+                "/job/batch",
+                json!({"inputs": [{"_path": "job/status", "jobid": 10}]}),
+                "200 OK",
+                json!({
+                    "results": [{
+                        "id": 10,
+                        "executeId": "eng-1",
+                        "group": evicted_group_server,
+                        "finished": false
+                    }]
+                }),
+            )
+            .await;
+            reply_to_rc(
+                &original_listener,
+                "/job/stopgroup",
+                json!({"group": evicted_group_server}),
+                "200 OK",
+                json!({}),
+            )
+            .await;
+            reply_to_rc(
+                &original_listener,
+                "/job/status",
+                json!({"jobid": 10}),
+                "200 OK",
+                json!({
+                    "id": 10,
+                    "executeId": "eng-1",
+                    "group": evicted_group_server,
+                    "finished": true
+                }),
+            )
+            .await;
+
+            // 3. Once rclone confirms job 12 finished, the next prune removes it.
+            reply_to_rc(
+                &original_listener,
+                "/job/status",
+                json!({"jobid": 12}),
+                "200 OK",
+                json!({
+                    "id": 12,
+                    "group": failed_group_server,
+                    "finished": true
+                }),
+            )
+            .await;
+        });
+
+        let after_finished = Instant::now() + FINISHED_PREVIEW_TTL + Duration::from_secs(1);
+        let after_finished_utc = chrono::Utc::now()
+            + chrono::Duration::from_std(FINISHED_PREVIEW_TTL + Duration::from_secs(1)).unwrap();
+        {
+            let mut guard = previews.lock().await;
+            prune_previews_at(&app, &mut guard, &jobs, after_finished, after_finished_utc).await;
+            assert!(guard.active.contains_key(&evicted_preview.execute_id));
+            assert!(guard.active.contains_key(&failed_preview.execute_id));
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stop_quick_run(
+                app.clone(),
+                created_evicted.quick_run.id,
+                Some(10),
+                Some("Fixture".into()),
+                Some(evicted_preview.execute_id.clone()),
+                Some(true),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !previews
+                .lock()
+                .await
+                .active
+                .contains_key(&evicted_preview.execute_id)
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), replacement_listener.accept())
+                .await
+                .is_err()
+        );
+
+        {
+            let mut guard = previews.lock().await;
+            prune_previews_at(&app, &mut guard, &jobs, after_finished, after_finished_utc).await;
+            assert!(!guard.active.contains_key(&failed_preview.execute_id));
+            assert!(guard.recovered.contains_key(&failed_preview.execute_id));
+        }
+        server.await.unwrap();
+
+        // Late recovery for the TTL-pruned finished preview succeeds idempotently even with empty
+        // rclone history, while wrong IDs and foreign executeIds remain rejected.
+        for _ in 0..2 {
+            assert_eq!(
+                recover_quick_run_preview(
+                    app.clone(),
+                    created_failed.quick_run.id.clone(),
+                    failed_preview.clone(),
+                )
+                .await
+                .unwrap(),
+                None
+            );
+        }
+        let lost = crate::localized_error!("backendErrors.job.lost");
+        assert_eq!(
+            recover_quick_run_preview(
+                app.clone(),
+                "preview-wrong-id".into(),
+                failed_preview.clone(),
+            )
+            .await
+            .unwrap_err(),
+            lost
+        );
+        assert_eq!(
+            recover_quick_run_preview(
+                app.clone(),
+                created_failed.quick_run.id.clone(),
+                QuickRunPreview {
+                    backend_name: "Fixture".into(),
+                    execute_id: "preview-foreign-exec".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+            lost
+        );
+        let replacement_server = crate::utils::spawn(async move {
+            reply_to_rc(
+                &replacement_listener,
+                "/job/list",
+                json!({}),
+                "200 OK",
+                json!({"executeId": "eng-2", "jobids": []}),
+            )
+            .await;
+        });
+        assert_eq!(
+            recover_quick_run_preview(
+                app,
+                "preview-unknown-id".into(),
+                QuickRunPreview {
+                    backend_name: "Fixture".into(),
+                    execute_id: "preview-unknown-exec".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+            lost
+        );
+        replacement_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_resync_execution_clears_unconfirmed_quick_run_for_subsequent_and_retried_undo() {
+        use crate::rclone::backend::runtime::RuntimeInfo;
+        use crate::rclone::commands::job::stop_resync_execution;
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+        use crate::utils::types::remotes::BisyncResyncMode;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = Backend::new_remote(
+            "Fixture",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let directory = TempDir::new().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("undo-resync-handoff", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend, CopySources::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "Fixture").await.unwrap();
+        manager
+            .set_runtime_info(
+                "Fixture",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let rev = manager.get_active().await.connection_revision;
+        let qr = QuickRun {
+            id: "qr-resync-undo".into(),
+            name: "TwoWay".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({
+                "app": {},
+                "rclone": { "path1": "drive:folder", "path2": "/target" }
+            }),
+        };
+        settings
+            .sub_settings(SUB_QUICK_RUNS)
+            .unwrap()
+            .set(&qr.id, &qr)
+            .unwrap();
+
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(AutomationsCache::new());
+        app.manage(RuntimeTasks::default());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let server = crate::utils::spawn(async move {
+            // 1. Initial Resync loses its response after rclone accepts job/batch.
+            reply_to_rc(
+                &listener,
+                "/operations/stat",
+                json!({"fs": "drive:", "remote": "folder"}),
+                "200 OK",
+                json!({"item": {"IsDir": true}}),
+            )
+            .await;
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let (body_start, content_length) = loop {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..index]);
+                    assert_eq!(headers.split_whitespace().nth(1), Some("/job/batch"));
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (index + 4, length);
+                }
+            };
+            while request.len() < body_start + content_length {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[body_start..body_start + content_length]).unwrap();
+            let group = body["_group"].as_str().unwrap().to_owned();
+            drop(stream);
+
+            // 2. Empty history with start_confirmed=true must still NOT clear unconfirmed.
+            reply_to_rc(
+                &listener,
+                "/job/list",
+                json!({}),
+                "200 OK",
+                json!({"executeId": "eng-1", "jobids": []}),
+            )
+            .await;
+
+            // 3. Real Undo step 1 discovers job 42 and confirms it stopped.
+            reply_to_rc(
+                &listener,
+                "/job/list",
+                json!({}),
+                "200 OK",
+                json!({"executeId": "eng-1", "jobids": [42]}),
+            )
+            .await;
+            reply_to_rc(
+                &listener,
+                "/job/batch",
+                json!({"inputs": [{"_path": "job/status", "jobid": 42}]}),
+                "200 OK",
+                json!({
+                    "results": [{
+                        "id": 42,
+                        "executeId": "eng-1",
+                        "group": group,
+                        "finished": false
+                    }]
+                }),
+            )
+            .await;
+            reply_to_rc(
+                &listener,
+                "/job/stopgroup",
+                json!({"group": group}),
+                "200 OK",
+                json!({}),
+            )
+            .await;
+            reply_to_rc(
+                &listener,
+                "/job/status",
+                json!({"jobid": 42}),
+                "200 OK",
+                json!({
+                    "id": 42,
+                    "executeId": "eng-1",
+                    "group": group,
+                    "finished": true
+                }),
+            )
+            .await;
+
+            // Subsequent retried stop_resync_execution, stop_quick_run, and delete_quick_run
+            // must succeed without requiring job 42 to still be in rclone's history.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+
+        let err = start_quick_run(
+            app.clone(),
+            "qr-resync-undo".into(),
+            Some(BisyncResyncOptions {
+                backend_name: "Fixture".into(),
+                backend_revision: rev.clone(),
+                path1: "drive:folder".into(),
+                path2: "/target".into(),
+                dry_run: false,
+                mode: Some(BisyncResyncMode::Path1),
+            }),
+            None,
+            Some("exec-resync-lost".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, crate::localized_error!("backendErrors.job.startUnconfirmed"));
+
+        let launches = app
+            .state::<BackendManager>()
+            .quick_run_launches_for("Fixture");
+        assert!(launches.is_unconfirmed("qr-resync-undo", "exec-resync-lost"));
+
+        let starter = Starter::quick_run("qr-resync-undo", "TwoWay", None);
+        // `start_confirmed: true` must not bypass a recorded unconfirmed start.
+        assert_eq!(
+            stop_resync_execution(
+                app.clone(),
+                "Fixture".into(),
+                rev.clone(),
+                "exec-resync-lost".into(),
+                "drive".into(),
+                starter.clone(),
+                true,
+            )
+            .await
+            .unwrap_err(),
+            crate::localized_error!("backendErrors.job.lost")
+        );
+        assert!(launches.is_unconfirmed("qr-resync-undo", "exec-resync-lost"));
+
+        stop_resync_execution(
+            app.clone(),
+            "Fixture".into(),
+            rev.clone(),
+            "exec-resync-lost".into(),
+            "drive".into(),
+            starter.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!launches.is_unconfirmed("qr-resync-undo", "exec-resync-lost"));
+        assert!(launches.is_stop_confirmed("qr-resync-undo", "exec-resync-lost"));
+
+        stop_resync_execution(
+            app.clone(),
+            "Fixture".into(),
+            rev.clone(),
+            "exec-resync-lost".into(),
+            "drive".into(),
+            starter,
+            false,
+        )
+        .await
+        .unwrap();
+
+        stop_quick_run(
+            app.clone(),
+            "qr-resync-undo".into(),
+            None,
+            Some("Fixture".into()),
+            None,
+            None,
+            Some(rev.clone()),
+        )
+        .await
+        .unwrap();
+        delete_quick_run(
+            app.clone(),
+            "qr-resync-undo".into(),
+            Some("Fixture".into()),
+            None,
+            Some(rev),
+        )
+        .await
+        .unwrap();
+        assert!(
+            get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-resync-undo")
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_stop_error_preserves_confirmed_execution_for_retry_after_history_eviction() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+
+        for fail_first in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = Backend::new_remote(
+                "Fixture",
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+            );
+            let directory = TempDir::new().unwrap();
+            let settings: AppSettingsManager =
+                rcman::SettingsManager::builder("partial-stop-error", "1.0.0")
+                    .with_config_dir(directory.path())
+                    .with_schema::<AppSettings>()
+                    .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("backend").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                    )
+                    .with_sub_settings(
+                        rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                    )
+                    .build()
+                    .unwrap();
+            let manager = BackendManager::new();
+            manager
+                .add(&settings, backend, CopySources::default())
+                .await
+                .unwrap();
+            manager.switch_to(&settings, "Fixture").await.unwrap();
+            let rev = manager.get_active().await.connection_revision;
+            let qr = QuickRun {
+                id: "qr-partial-stop".into(),
+                name: "TwoWay".into(),
+                description: None,
+                operation_type: OperationType::Bisync,
+                remote_name: "drive".into(),
+                config: json!({
+                    "app": {},
+                    "rclone": { "path1": "drive:folder", "path2": "/target" }
+                }),
+            };
+            settings
+                .sub_settings(SUB_QUICK_RUNS)
+                .unwrap()
+                .set(&qr.id, &qr)
+                .unwrap();
+
+            let app = AppHandle::default();
+            app.manage(settings);
+            app.manage(manager);
+            app.manage(AutomationsCache::new());
+            app.manage(RuntimeTasks::default());
+            app.manage(AutomationScheduler::new());
+            app.manage(WatcherManager::new());
+            app.manage(RcloneState::new(
+                reqwest::Client::new(),
+                Arc::new(RoutingTransport::new(app.clone())),
+            ));
+
+            let launches = app
+                .state::<BackendManager>()
+                .quick_run_launches_for("Fixture");
+            launches.record_unconfirmed("qr-partial-stop", "exec-a");
+            launches.record_unconfirmed("qr-partial-stop", "exec-b");
+
+            let mut meta_a = JobMetadata::new("drive", JobType::Bisync, vec![], "")
+                .with_starter(Some(Starter::quick_run("qr-partial-stop", "TwoWay", None)))
+                .with_execute_id(Some("exec-a".into()));
+            meta_a.prepare_execution();
+            let group_a = meta_a.group_name();
+
+            let mut meta_b = JobMetadata::new("drive", JobType::Bisync, vec![], "")
+                .with_starter(Some(Starter::quick_run("qr-partial-stop", "TwoWay", None)))
+                .with_execute_id(Some("exec-b".into()));
+            meta_b.prepare_execution();
+            let group_b = meta_b.group_name();
+
+            let (failed_id, failed_exec, failed_group, confirmed_exec) = if fail_first {
+                (41, "exec-a", group_a.clone(), "exec-b")
+            } else {
+                (42, "exec-b", group_b.clone(), "exec-a")
+            };
+
+            let server = crate::utils::spawn(async move {
+                reply_to_rc(
+                    &listener,
+                    "/job/list",
+                    json!({}),
+                    "200 OK",
+                    json!({"executeId": "eng-1", "jobids": [41, 42]}),
+                )
+                .await;
+                reply_to_rc(
+                    &listener,
+                    "/job/batch",
+                    json!({
+                        "inputs": [
+                            {"_path": "job/status", "jobid": 41},
+                            {"_path": "job/status", "jobid": 42}
+                        ]
+                    }),
+                    "200 OK",
+                    json!({
+                        "results": [
+                            {
+                                "id": 41,
+                                "executeId": "eng-1",
+                                "group": group_a,
+                                "finished": false
+                            },
+                            {
+                                "id": 42,
+                                "executeId": "eng-1",
+                                "group": group_b,
+                                "finished": false
+                            }
+                        ]
+                    }),
+                )
+                .await;
+                if fail_first {
+                    reply_to_rc(
+                        &listener,
+                        "/job/stopgroup",
+                        json!({"group": group_a}),
+                        "500 Internal Server Error",
+                        json!({"error": "temporary stop failure"}),
+                    )
+                    .await;
+                    reply_to_rc(
+                        &listener,
+                        "/job/stopgroup",
+                        json!({"group": group_b}),
+                        "200 OK",
+                        json!({}),
+                    )
+                    .await;
+                    reply_to_rc(
+                        &listener,
+                        "/job/status",
+                        json!({"jobid": 42}),
+                        "200 OK",
+                        json!({
+                            "id": 42,
+                            "executeId": "eng-1",
+                            "group": group_b,
+                            "finished": true
+                        }),
+                    )
+                    .await;
+                } else {
+                    reply_to_rc(
+                        &listener,
+                        "/job/stopgroup",
+                        json!({"group": group_a}),
+                        "200 OK",
+                        json!({}),
+                    )
+                    .await;
+                    reply_to_rc(
+                        &listener,
+                        "/job/status",
+                        json!({"jobid": 41}),
+                        "200 OK",
+                        json!({
+                            "id": 41,
+                            "executeId": "eng-1",
+                            "group": group_a,
+                            "finished": true
+                        }),
+                    )
+                    .await;
+                    reply_to_rc(
+                        &listener,
+                        "/job/stopgroup",
+                        json!({"group": group_b}),
+                        "500 Internal Server Error",
+                        json!({"error": "temporary stop failure"}),
+                    )
+                    .await;
+                }
+
+                // On retry, the already-confirmed job is absent from rclone's job history.
+                reply_to_rc(
+                    &listener,
+                    "/job/list",
+                    json!({}),
+                    "200 OK",
+                    json!({"executeId": "eng-1", "jobids": [failed_id]}),
+                )
+                .await;
+                reply_to_rc(
+                    &listener,
+                    "/job/batch",
+                    json!({"inputs": [{"_path": "job/status", "jobid": failed_id}]}),
+                    "200 OK",
+                    json!({
+                        "results": [{
+                            "id": failed_id,
+                            "executeId": "eng-1",
+                            "group": failed_group,
+                            "finished": false
+                        }]
+                    }),
+                )
+                .await;
+                reply_to_rc(
+                    &listener,
+                    "/job/stopgroup",
+                    json!({"group": failed_group}),
+                    "200 OK",
+                    json!({}),
+                )
+                .await;
+                reply_to_rc(
+                    &listener,
+                    "/job/status",
+                    json!({"jobid": failed_id}),
+                    "200 OK",
+                    json!({
+                        "id": failed_id,
+                        "executeId": "eng-1",
+                        "group": failed_group,
+                        "finished": true
+                    }),
+                )
+                .await;
+            });
+
+            let err = delete_quick_run(
+                app.clone(),
+                "qr-partial-stop".into(),
+                Some("Fixture".into()),
+                None,
+                Some(rev.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, crate::localized_error!("backendErrors.job.lost"));
+            assert!(
+                get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-partial-stop")
+                    .unwrap()
+                    .is_some()
+            );
+            let remaining = launches.unconfirmed_for("qr-partial-stop");
+            assert!(!remaining.contains(confirmed_exec), "fail_first={fail_first}");
+            assert!(remaining.contains(failed_exec), "fail_first={fail_first}");
+
+            delete_quick_run(
+                app.clone(),
+                "qr-partial-stop".into(),
+                Some("Fixture".into()),
+                None,
+                Some(rev),
+            )
+            .await
+            .unwrap();
+            assert!(launches.unconfirmed_for("qr-partial-stop").is_empty());
+            assert!(
+                get_quick_run(app.state::<AppSettingsManager>().inner(), "qr-partial-stop")
+                    .unwrap()
+                    .is_none()
+            );
+            server.await.unwrap();
+        }
     }
 }

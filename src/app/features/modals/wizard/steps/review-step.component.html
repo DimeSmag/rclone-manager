@@ -206,13 +206,24 @@
               <mat-icon svgIcon="eye" aria-hidden="true"></mat-icon>
               <div>
                 <strong>{{ 'modals.wizard.preview.title' | translate }}</strong>
-                <p>{{ 'modals.wizard.preview.description' | translate }}</p>
+                <p>
+                  {{
+                    (state.previewLocalStatus() === 'missing'
+                      ? 'modals.wizard.preview.bisyncMissingLocal'
+                      : 'modals.wizard.preview.description'
+                    ) | translate
+                  }}
+                </p>
               </div>
             </div>
             <button
               matButton="tonal"
               type="button"
-              [disabled]="state.previewBlocksStart() || state.reviewTargetChanged()"
+              [disabled]="
+                state.previewBlocksStart() ||
+                state.reviewTargetChanged() ||
+                state.previewLocalStatus() !== 'ready'
+              "
               (click)="state.runPreview()"
             >
               {{ 'modals.wizard.preview.run' | translate }}

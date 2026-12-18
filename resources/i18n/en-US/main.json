@@ -3289,6 +3289,7 @@
       "preview": {
         "title": "See what will happen first",
         "description": "A test run compares both sides and lists every file it would copy, replace or delete. No file is changed.",
+        "bisyncMissingLocal": "The local folder does not exist yet, so a test run cannot be started without creating it. You can still set it up — the folder will be created when you start.",
         "run": "Show me what will change",
         "running": "Comparing files…",
         "checked": {

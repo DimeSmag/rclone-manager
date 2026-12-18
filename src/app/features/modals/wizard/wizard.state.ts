@@ -134,6 +134,8 @@ export class WizardState {
   private readonly whereBackendRevision = signal(this.backend.activeConnectionRevision());
   private readonly reselectBisyncTarget = signal(false);
   private readonly checkingPaths = signal(false);
+  readonly previewLocalStatus = signal<'ready' | 'checking' | 'missing'>('ready');
+  private previewLocalCheckToken = 0;
   private validateNewBisyncTarget = false;
   private readonly remoteFacade = inject(RemoteFacadeService);
   private readonly navigation = inject(NavigationDispatcherService);
@@ -1052,6 +1054,8 @@ export class WizardState {
     this.localPath.set(path);
     this.localFree.set(undefined);
     this.localFolderSize.set(undefined);
+    this.previewLocalCheckToken++;
+    this.previewLocalStatus.set('ready');
     if (!this.remotePathChosen && this.localIsSource()) this.suggestRemotePath(baseName(path));
   }
 
@@ -1173,7 +1177,9 @@ export class WizardState {
     void this.cancelPreview();
     this.reviewBackend.set(backend);
     this.reviewBackendRevision.set(revision);
-    this.step.set(this.hasWhen() ? 'when' : 'review');
+    const nextStep = this.hasWhen() ? 'when' : 'review';
+    this.step.set(nextStep);
+    if (nextStep === 'review') this.checkReviewLocalFolder();
   }
 
   toReview(): void {
@@ -1187,6 +1193,45 @@ export class WizardState {
     this.reviewBackend.set(this.backend.activeBackend());
     this.reviewBackendRevision.set(this.backend.activeConnectionRevision());
     this.step.set('review');
+    this.checkReviewLocalFolder();
+  }
+
+  private checkReviewLocalFolder(): void {
+    const token = ++this.previewLocalCheckToken;
+    if (!this.plan()?.firstRunResync) {
+      this.previewLocalStatus.set('ready');
+      return;
+    }
+    const localPath = this.localPath().trim();
+    const backend = this.reviewBackend();
+    const revision = this.reviewBackendRevision();
+    this.previewLocalStatus.set('checking');
+    void this.service
+      .localFolderExists(localPath)
+      .then(exists => {
+        if (
+          this.closing ||
+          this.closed ||
+          token !== this.previewLocalCheckToken ||
+          this.step() !== 'review' ||
+          this.localPath().trim() !== localPath ||
+          this.reviewBackend() !== backend ||
+          this.reviewBackendRevision() !== revision
+        ) {
+          return;
+        }
+        this.previewLocalStatus.set(exists === false ? 'missing' : 'ready');
+      })
+      .catch(() => {
+        if (
+          !this.closing &&
+          !this.closed &&
+          token === this.previewLocalCheckToken &&
+          this.step() === 'review'
+        ) {
+          this.previewLocalStatus.set('ready');
+        }
+      });
   }
 
   private resetSchedule(schedule: WizardSchedule): void {
@@ -1327,7 +1372,8 @@ export class WizardState {
       this.step() !== 'review' ||
       this.saveUnconfirmed() ||
       this.previewBlocksStart() ||
-      this.reviewTargetChanged()
+      this.reviewTargetChanged() ||
+      this.previewLocalStatus() !== 'ready'
     )
       return;
     const input = this.buildInput();
@@ -1607,6 +1653,8 @@ export class WizardState {
     this.answers.set({});
     this.result.set(null);
     this.initialResyncMode.set('path1');
+    this.previewLocalCheckToken++;
+    this.previewLocalStatus.set('ready');
     void this.cancelPreview();
     this.step.set('goal');
   }

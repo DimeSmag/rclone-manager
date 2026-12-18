@@ -42,7 +42,7 @@ import { RemotePresetsService } from '../remote/remote-presets';
 import { JobManagementService } from '../operations/job-management.service';
 import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
-import { QuickRunService } from './quick-run.service';
+import { QuickRunSaveResult, QuickRunService } from './quick-run.service';
 import { generatePrefixedId } from 'src/app/shared/utils';
 import { FILE_REPORT_OPERATIONS } from 'src/app/shared/utils/job-report.util';
 import {
@@ -273,6 +273,20 @@ export class WizardService extends TauriBaseService {
     return entries.every(({ item }) => item === null || item?.IsDir === true);
   }
 
+  /** Whether `localPath` already exists as a folder; `null` when it is a file or cannot be checked. */
+  async localFolderExists(localPath: string): Promise<boolean | null> {
+    const trimmed = localPath.trim();
+    if (!trimmed) return false;
+    try {
+      const { root, relative } = this.paths.splitLocalForStat(trimmed);
+      const { item } = await this.fileOps.getStat(root, relative, NAMES_ONLY, ORIGIN);
+      if (item === null) return false;
+      return item?.IsDir === true ? true : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Total bytes under an rclone path, local or remote; undefined when it cannot be measured. */
   async folderSize(fs: string): Promise<number | undefined> {
     try {
@@ -392,13 +406,27 @@ export class WizardService extends TauriBaseService {
       throw new Error(BISYNC_TARGET_CHANGED);
     }
     const preview = { backendName, executeId: generatePrefixedId('preview') };
-    const saved = await this.quickRuns.save(
-      { ...asDryRun(input), name: previewName },
-      backendName,
-      true,
-      preview,
-      ...(resync ? [resync.backendRevision] : [])
-    );
+    let saved: QuickRunSaveResult | null;
+    try {
+      saved = await this.quickRuns.save(
+        { ...asDryRun(input), name: previewName },
+        backendName,
+        true,
+        preview,
+        ...(resync ? [resync.backendRevision] : [])
+      );
+    } catch {
+      const removeUnconfirmed = async (): Promise<void> => {
+        if (!(await this.quickRuns.remove('', backendName, preview))) {
+          throw new WizardPreviewError(
+            'modals.bisyncResync.previewCleanupFailed',
+            removeUnconfirmed
+          );
+        }
+      };
+      await removeUnconfirmed();
+      return null;
+    }
     if (!saved) return null;
     let cleanupPending = true;
     const removePreview = async (): Promise<void> => {
@@ -730,8 +758,11 @@ export class WizardService extends TauriBaseService {
       });
     }
     if (quickRun) {
-      if (!resyncExecution && !backendRevision)
-        await this.quickRuns.stop(quickRun.id, { backendName, throwOnError: true });
+      await this.quickRuns.stop(quickRun.id, {
+        backendName,
+        ...(backendRevision ? { backendRevision } : {}),
+        throwOnError: true,
+      });
       const removed = backendRevision
         ? await this.quickRuns.remove(quickRun.id, backendName, undefined, backendRevision)
         : await this.quickRuns.remove(quickRun.id, backendName);

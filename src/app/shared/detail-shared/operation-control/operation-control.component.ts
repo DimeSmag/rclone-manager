@@ -56,6 +56,7 @@ import { PillDirective } from '../../directives/pill.directive';
 export class OperationControlComponent {
   readonly config = input.required<OperationControlConfig>();
   readonly dryRun = input<boolean>(false);
+  readonly canResync = input<boolean>(true);
   /** The reports the profile or Quick Run asks for; file reports are on while there is one. */
   readonly reports = input<readonly JobReportKey[]>([]);
   readonly startJob = output<PrimaryActionType>();

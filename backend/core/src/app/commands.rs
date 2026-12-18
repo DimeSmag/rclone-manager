@@ -235,7 +235,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (update_quick_run, $crate::services::flow::quick_run::commands::update_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput]);
             (delete_quick_run, $crate::services::flow::quick_run::commands::delete_quick_run, [quick_run_id: String, backend_name: Option<String>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>]);
             (start_quick_run, $crate::services::flow::quick_run::commands::start_quick_run, [quick_run_id: String, resync: Option<$crate::utils::types::remotes::BisyncResyncOptions>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, execute_id: Option<String>]);
-            (stop_quick_run, $crate::services::flow::quick_run::commands::stop_quick_run, [quick_run_id: String, job_id: Option<u64>, backend_name: Option<String>, execute_id: Option<String>, wait_for_completion: Option<bool>]);
+            (stop_quick_run, $crate::services::flow::quick_run::commands::stop_quick_run, [quick_run_id: String, job_id: Option<u64>, backend_name: Option<String>, execute_id: Option<String>, wait_for_completion: Option<bool>, backend_revision: Option<String>]);
             (recover_quick_run_preview, $crate::services::flow::quick_run::commands::recover_quick_run_preview, [quick_run_id: String, preview: $crate::services::flow::quick_run::types::QuickRunPreview]);
 
             // WORKFLOWS (FLOW WORKSPACE)

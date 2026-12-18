@@ -23,6 +23,7 @@ import { FormatTimePipe } from '@app/pipes';
 import { CdkMenuModule } from '@angular/cdk/menu';
 import {
   deepEqual,
+  extractBisyncPaths,
   extractProfileSource,
   extractProfileDest,
   getRcloneCfg,
@@ -1040,7 +1041,7 @@ export class AppDetailComponent {
     } as Partial<RemoteSettings>);
   }
 
-  private readonly resyncTarget = computed(() => {
+  protected readonly resyncTarget = computed(() => {
     if (this.currentOpType() !== 'bisync') return null;
     const control = this.controlConfigs()[0];
     if (!control?.profileName || control.isActive || control.isLoading) return null;
@@ -1049,19 +1050,16 @@ export class AppDetailComponent {
     const rclone = quickRun
       ? quickRunRclone(quickRun.config)
       : getRcloneCfg(this.getProfileConfigMap<ProfileConfig>('bisync')?.[control.profileName]);
-    const path1 = extractProfileSource(rclone);
-    const path2 = extractProfileDest(rclone);
-    if (typeof path1 !== 'string' || !path1.trim() || typeof path2 !== 'string' || !path2.trim()) {
-      return null;
-    }
+    const paths = extractBisyncPaths(rclone);
+    if (!paths) return null;
 
     const backendRevision = this.backendService.activeConnectionRevision();
     if (!backendRevision) return null;
     const options: BisyncResyncOptions = {
       backendName: this.backendService.activeBackend(),
       backendRevision,
-      path1,
-      path2,
+      path1: paths.path1,
+      path2: paths.path2,
       dryRun: bisyncDryRunOf(rclone),
     };
     return {
@@ -1274,8 +1272,10 @@ export class AppDetailComponent {
 
     const rawRclone = qr ? quickRunRclone(qr.config) : (getRcloneCfg(config) ?? {});
     const opData = (rawRclone[type] as Record<string, unknown> | undefined) ?? rawRclone;
-    const resolvedSource = (extractProfileSource(opData) ?? extractProfileSource(rawRclone)) as
-      string | undefined;
+    const bisyncPaths = type === 'bisync' ? extractBisyncPaths(rawRclone) : null;
+    const resolvedSource = (bisyncPaths?.path1 ??
+      extractProfileSource(opData) ??
+      extractProfileSource(rawRclone)) as string | undefined;
     const isSafMount =
       isMount &&
       (opData['mountType'] === 'saf' ||
@@ -1283,7 +1283,8 @@ export class AppDetailComponent {
         String(opData['mountPoint'] ?? rawRclone['mountPoint'] ?? '').startsWith('saf://'));
     const rawDest = isSafMount
       ? `saf://${this.selectedRemote().name}`
-      : ((extractProfileDest(opData) ?? extractProfileDest(rawRclone)) as string | undefined);
+      : ((bisyncPaths?.path2 ?? extractProfileDest(opData) ?? extractProfileDest(rawRclone)) as
+          string | undefined);
     const isAutomaticMount = isMount && rawDest === '*';
     const resolvedDest = isAutomaticMount
       ? isActive

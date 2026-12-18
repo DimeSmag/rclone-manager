@@ -343,6 +343,40 @@ describe('AppDetailComponent', () => {
     expect(config.DryRun).toBe(true);
   });
 
+  it('supports single-element array bisync paths and disables Resync for invalid configs', () => {
+    const dialog = TestBed.inject(MatDialog);
+    vi.spyOn(dialog, 'open').mockReturnValue({
+      afterClosed: () => new Subject<BisyncResyncMode | undefined>().asObservable(),
+      close: vi.fn(),
+    } as never);
+
+    fixture.componentRef.setInput('mainOperationType', 'operations');
+    fixture.componentRef.setInput('selectedSyncOperation', 'bisync');
+    fixture.componentRef.setInput('remoteSettings', {
+      bisyncConfigs: {
+        Default: { app: {}, rclone: { path1: ['/local'], path2: 'drive:folder' } },
+      },
+    });
+    expect(component['resyncTarget']()).toMatchObject({
+      options: { path1: '/local', path2: 'drive:folder', dryRun: false },
+    });
+    component.confirmResync();
+    expect(dialog.open).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dialog.open).mock.calls[0][1]?.data).toMatchObject({
+      options: { path1: '/local', path2: 'drive:folder', dryRun: false },
+    });
+
+    vi.mocked(dialog.open).mockClear();
+    fixture.componentRef.setInput('remoteSettings', {
+      bisyncConfigs: {
+        Default: { app: {}, rclone: { path1: ['/a', '/b'], path2: 'drive:folder' } },
+      },
+    });
+    expect(component['resyncTarget']()).toBeNull();
+    component.confirmResync();
+    expect(dialog.open).not.toHaveBeenCalled();
+  });
+
   it('shows each automatic mount in Monitoring and Configuration as its assigned drive changes', () => {
     const translate = TestBed.inject(TranslateService);
     translate.setTranslation('sk-SK', {

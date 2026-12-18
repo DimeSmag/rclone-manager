@@ -3289,6 +3289,7 @@
       "preview": {
         "title": "Voir d'abord ce qui va se passer",
         "description": "Un essai compare les deux côtés et liste chaque fichier qu'il copierait, remplacerait ou supprimerait. Aucun fichier n'est modifié.",
+        "bisyncMissingLocal": "Le dossier local n'existe pas encore : un essai ne peut donc pas être lancé sans le créer. Vous pouvez quand même configurer ; le dossier sera créé au démarrage.",
         "run": "Montrer ce qui va changer",
         "running": "Comparaison des fichiers…",
         "checked": {

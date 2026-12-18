@@ -5,7 +5,7 @@ use log::info;
 use parking_lot::RwLock as SyncRwLock;
 use tokio::sync::RwLock;
 
-use crate::services::flow::quick_run::types::QuickRunPreviews;
+use crate::services::flow::quick_run::types::{QuickRunLaunchRegistry, QuickRunPreviews};
 use crate::services::settings::AppSettingsManager;
 use crate::utils::constants::{
     ENGINE_SUB_SETTINGS, LOCAL_BACKEND_NAME, SUB_BACKEND, SUB_QUICK_RUNS, SUB_REMOTES,
@@ -28,6 +28,7 @@ struct BackendState {
     jobs: Arc<JobCache>,
     remotes: Arc<RemoteCache>,
     preview_runs: Arc<tokio::sync::Mutex<QuickRunPreviews>>,
+    quick_run_launches: Arc<QuickRunLaunchRegistry>,
 }
 
 /// Inner state that must always be read/written together to avoid index drift.
@@ -191,6 +192,10 @@ impl BackendManager {
         backend_name: &str,
     ) -> Arc<tokio::sync::Mutex<QuickRunPreviews>> {
         self.backend_state(backend_name, |state| state.preview_runs.clone())
+    }
+
+    pub(crate) fn quick_run_launches_for(&self, backend_name: &str) -> Arc<QuickRunLaunchRegistry> {
+        self.backend_state(backend_name, |state| state.quick_run_launches.clone())
     }
 
     pub async fn remote_cache(&self) -> Arc<RemoteCache> {

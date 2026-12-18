@@ -6,6 +6,7 @@ import {
   formatValueDisplay,
   extractProfileSource,
   extractProfileDest,
+  extractBisyncPaths,
   getAppConfigValues,
   getRuntimeRemoteProfiles,
 } from './profile-config.util';
@@ -67,6 +68,36 @@ describe('profile-config.util', () => {
 
     it('extracts dest as fallback', () => {
       expect(extractProfileDest({ dest: 'drive:legacy-dest' })).toBe('drive:legacy-dest');
+    });
+  });
+
+  describe('extractBisyncPaths', () => {
+    it('extracts string and single-element array paths matching backend precedence', () => {
+      expect(extractBisyncPaths({ path1: '/local', path2: 'drive:folder' })).toEqual({
+        path1: '/local',
+        path2: 'drive:folder',
+      });
+      expect(extractBisyncPaths({ path1: ['/local'], path2: 'drive:folder' })).toEqual({
+        path1: '/local',
+        path2: 'drive:folder',
+      });
+      expect(extractBisyncPaths({ path1: ['', '/local'], path2: ['drive:folder'] })).toEqual({
+        path1: '/local',
+        path2: 'drive:folder',
+      });
+      expect(extractBisyncPaths({ source: ['/legacy'], path1: '', dest: 'drive:legacy' })).toEqual({
+        path1: '/legacy',
+        path2: 'drive:legacy',
+      });
+    });
+
+    it('rejects empty, whitespace, missing, or multi-source configurations', () => {
+      expect(extractBisyncPaths(null)).toBeNull();
+      expect(extractBisyncPaths({ path1: [], path2: 'drive:folder' })).toBeNull();
+      expect(extractBisyncPaths({ path1: [''], path2: 'drive:folder' })).toBeNull();
+      expect(extractBisyncPaths({ path1: ['/a', '/b'], path2: 'drive:folder' })).toBeNull();
+      expect(extractBisyncPaths({ path1: '   ', path2: 'drive:folder' })).toBeNull();
+      expect(extractBisyncPaths({ path1: '/local', path2: [] })).toBeNull();
     });
   });
 
