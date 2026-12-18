@@ -308,6 +308,7 @@ export type BisyncResyncMode = (typeof BISYNC_RESYNC_MODES)[number];
 
 export interface BisyncResyncOptions {
   backendName: string;
+  backendRevision: string;
   path1: string;
   path2: string;
   dryRun: boolean;

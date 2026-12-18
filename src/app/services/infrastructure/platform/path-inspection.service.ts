@@ -312,7 +312,8 @@ export class PathInspectionService extends TauriBaseService {
     path: unknown,
     pathStyle: PathStyle,
     parentOnly: boolean,
-    backendName?: string
+    backendName?: string,
+    backendRevision?: string
   ): Promise<void> {
     if (typeof path !== 'string' || !path || !this.pathService.isTrulyLocalPath(path, pathStyle))
       return;
@@ -323,7 +324,14 @@ export class PathInspectionService extends TauriBaseService {
       if (!targetPath) return;
     }
     const { root, relative } = this.pathService.splitLocalForStat(targetPath, pathStyle);
-    await this.remoteFileOps.makeDirectory(root, relative, undefined, undefined, backendName);
+    await this.remoteFileOps.makeDirectory(
+      root,
+      relative,
+      undefined,
+      undefined,
+      backendName,
+      ...(backendRevision !== undefined ? [backendRevision] : [])
+    );
   }
 
   async createRequiredDirectories(
@@ -363,7 +371,8 @@ export class PathInspectionService extends TauriBaseService {
   async createRequiredDirectoriesForOperation(
     opType: string,
     rclone: Record<string, unknown>,
-    backendName?: string
+    backendName?: string,
+    backendRevision?: string
   ): Promise<void> {
     if (!rclone) return;
     const pathStyle = this.pathService.enginePathStyle();
@@ -374,8 +383,8 @@ export class PathInspectionService extends TauriBaseService {
     } else if (opType === 'bisync') {
       const path1 = rclone['path1'] ?? rclone['source'] ?? rclone['srcFs'];
       const path2 = rclone['path2'] ?? rclone['dest'] ?? rclone['dstFs'];
-      await this.createLocalDirectory(path1, pathStyle, false, backendName);
-      await this.createLocalDirectory(path2, pathStyle, false, backendName);
+      await this.createLocalDirectory(path1, pathStyle, false, backendName, backendRevision);
+      await this.createLocalDirectory(path2, pathStyle, false, backendName, backendRevision);
     }
   }
 }

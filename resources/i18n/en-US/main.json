@@ -3446,7 +3446,7 @@
       },
       "previewCancelling": "Stopping the preview…",
       "previewCancelFailed": "Could not confirm that the preview stopped. Check its job status.",
-      "previewCleanupFailed": "Could not remove the temporary preview. Check the Quick Run before starting the setup again."
+      "previewCleanupFailed": "Could not remove the temporary preview. Retry the cleanup in the wizard."
     }
   },
   "nautilus": {
@@ -4188,7 +4188,7 @@
       "bisyncAborted": "Bisync stopped after an error. Check both paths, then choose “Resync” to run it once if you need to rebuild the file listings.",
       "bisyncWorkdirUnavailable": "The default working directory for Bisync is unavailable on Android.",
       "bisyncWorkdirCreateFailed": "Could not create the default working directory for Bisync on Android.",
-      "bisyncTargetChanged": "The backend, paths, or dry-run setting changed. Review the current settings and confirm again."
+      "bisyncTargetChanged": "The backend connection, paths, or dry-run setting changed. Review the current settings and confirm again."
     },
     "serve": {
       "remoteEmpty": "Remote name cannot be empty",

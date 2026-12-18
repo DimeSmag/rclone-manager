@@ -3485,7 +3485,7 @@
       },
       "previewCancelling": "Zastavuje sa skúšobný beh…",
       "previewCancelFailed": "Nepodarilo sa potvrdiť zastavenie skúšobného behu. Skontrolujte stav úlohy.",
-      "previewCleanupFailed": "Dočasný skúšobný beh sa nepodarilo odstrániť. Pred opätovným nastavením skontrolujte rýchle spustenie."
+      "previewCleanupFailed": "Dočasný skúšobný beh sa nepodarilo odstrániť. Zopakujte odstránenie v sprievodcovi."
     }
   },
   "nautilus": {
@@ -4260,7 +4260,7 @@
       "bisyncAborted": "Obojsmerná synchronizácia sa zastavila po chybe. Skontrolujte obe cesty. Ak treba znova vytvoriť zoznamy súborov, zvoľte „Resync“ na jedno spustenie.",
       "bisyncWorkdirUnavailable": "Predvolený pracovný priečinok pre Bisync nie je v systéme Android dostupný.",
       "bisyncWorkdirCreateFailed": "V systéme Android sa nepodarilo vytvoriť predvolený pracovný priečinok pre Bisync.",
-      "bisyncTargetChanged": "Zmenil sa server, niektorá z ciest alebo nastavenie skúšobného behu. Skontrolujte aktuálne nastavenia a znova potvrďte spustenie."
+      "bisyncTargetChanged": "Zmenilo sa pripojenie k serveru, cesty alebo nastavenie skúšobného behu. Skontrolujte aktuálne nastavenia a potvrďte spustenie znova."
     },
     "serve": {
       "remoteEmpty": "Názov vzdialeného úložiska nemôže byť prázdny",

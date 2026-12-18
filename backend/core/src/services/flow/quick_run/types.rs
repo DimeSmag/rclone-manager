@@ -157,10 +157,16 @@ pub struct QuickRunPreview {
     pub execute_id: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveQuickRunPreview {
+    pub(crate) record: QuickRun,
+    pub(crate) backend: crate::rclone::backend::types::Backend,
+}
+
 /// Temporary runs and recovery confirmations for one backend, keyed by execution ID.
 #[derive(Debug, Default)]
 pub(crate) struct QuickRunPreviews {
-    pub(crate) active: HashMap<String, QuickRun>,
+    pub(crate) active: HashMap<String, ActiveQuickRunPreview>,
     pub(crate) recovered: HashMap<String, String>,
 }
 

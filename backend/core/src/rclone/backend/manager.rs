@@ -76,7 +76,7 @@ pub struct BackendManager {
     /// Combined lock for backends list + active index.
     /// Never split these into two locks — see `BackendsState` docs.
     state: RwLock<BackendsState>,
-    /// Serialize user-triggered switches through cache and scheduler reconciliation.
+    /// Serialize backend selection and connection edits with writes to the selected settings.
     pub(crate) switch_lock: tokio::sync::Mutex<()>,
     /// Runtime connectivity info (version, os, status) - not persisted
     runtime_info: RwLock<HashMap<String, RuntimeInfo>>,
@@ -111,6 +111,24 @@ impl BackendManager {
             );
         }
         Ok(state.active().clone())
+    }
+
+    /// Capture the confirmed connection before changing files or settings on it.
+    pub(crate) async fn get_active_for_revision(
+        &self,
+        name: Option<&str>,
+        revision: Option<&str>,
+    ) -> Result<Backend, String> {
+        let Some(revision) = revision else {
+            return self.get_active_checked(name).await;
+        };
+        let backend = self.get_active().await;
+        if name != Some(backend.name.as_str()) || backend.connection_revision != revision {
+            return Err(crate::localized_error!(
+                "backendErrors.operations.bisyncTargetChanged"
+            ));
+        }
+        Ok(backend)
     }
 
     /// Get the name of the active backend
@@ -275,7 +293,7 @@ impl BackendManager {
     pub async fn add(
         &self,
         manager: &AppSettingsManager,
-        backend: Backend,
+        mut backend: Backend,
         copy: CopySources<'_>,
     ) -> Result<(), String> {
         let mut state = self.state.write().await;
@@ -343,18 +361,31 @@ impl BackendManager {
         setup_profile(SUB_QUICK_RUNS, copy.flow);
         setup_profile(SUB_WORKFLOWS, copy.flow);
 
+        backend.connection_revision = uuid::Uuid::new_v4().to_string();
         state.backends.push(backend);
         Ok(())
     }
 
     /// Update an existing backend's connection details
-    pub async fn update(&self, name: &str, backend: Backend) -> Result<(), String> {
+    pub async fn update(&self, name: &str, mut backend: Backend) -> Result<(), String> {
         let mut state = self.state.write().await;
 
         let index = state.find_index(name).ok_or_else(
             || crate::localized_error!("backendErrors.backend.notFound", "name" => name),
         )?;
 
+        let current = &state.backends[index];
+        backend.connection_revision = if current.host != backend.host
+            || current.port != backend.port
+            || current.username != backend.username
+            || current.password != backend.password
+            || current.config_path != backend.config_path
+            || current.config_password != backend.config_password
+        {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            current.connection_revision.clone()
+        };
         info!("Updating backend: {name}");
         state.backends[index] = backend;
         Ok(())
@@ -519,6 +550,7 @@ impl BackendManager {
 
     /// Load backends from settings
     pub async fn load_from_settings(&self, manager: &AppSettingsManager) -> Result<(), String> {
+        let _selection = self.switch_lock.lock().await;
         let connections = manager
             .sub_settings("connections")
             .map_err(|e| e.to_string())?;

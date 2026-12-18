@@ -3446,7 +3446,7 @@
       },
       "previewCancelling": "Simülasyon durduruluyor…",
       "previewCancelFailed": "Simülasyonun durduğu doğrulanamadı. İşin durumunu kontrol et.",
-      "previewCleanupFailed": "Geçici önizleme silinemedi. Yeniden kurmadan önce hızlı çalıştırmayı kontrol et."
+      "previewCleanupFailed": "Geçici önizleme silinemedi. Sihirbazda silmeyi yeniden dene."
     }
   },
   "nautilus": {
@@ -4188,7 +4188,7 @@
       "bisyncAborted": "Çift yönlü senkronizasyon bir hata nedeniyle durdu. İki yolu da kontrol et. Dosya listelerini yeniden oluşturman gerekirse bir kez “Yeniden Senkronize Et” eylemini kullan.",
       "bisyncWorkdirUnavailable": "Bisync için varsayılan çalışma dizini Android’de kullanılamıyor.",
       "bisyncWorkdirCreateFailed": "Android’de Bisync için varsayılan çalışma dizini oluşturulamadı.",
-      "bisyncTargetChanged": "Sunucu, yollar veya simülasyon ayarı değişti. Güncel ayarları gözden geçir ve yeniden onayla."
+      "bisyncTargetChanged": "Arka uç bağlantısı, yollar veya simülasyon ayarı değişti. Geçerli ayarları kontrol et ve yeniden onayla."
     },
     "serve": {
       "remoteEmpty": "Uzak bağlantı adı boş olamaz",

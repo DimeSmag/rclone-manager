@@ -105,6 +105,7 @@ describe('AppDetailComponent', () => {
     validateCron: ReturnType<typeof vi.fn>;
   };
   const activeBackend = signal('Local');
+  const activeConnectionRevision = signal('revision');
 
   let appSettingsServiceMock: {
     isTrayAvailable: ReturnType<typeof signal<boolean>>;
@@ -122,6 +123,7 @@ describe('AppDetailComponent', () => {
 
   beforeEach(() => {
     activeBackend.set('Local');
+    activeConnectionRevision.set('revision');
     remoteFacadeMock = {
       selectedRemote: signal<Remote | null>({
         name: 'test-remote',
@@ -192,7 +194,7 @@ describe('AppDetailComponent', () => {
         { provide: JobManagementService, useValue: jobServiceMock },
         { provide: QuickRunService, useValue: quickRunServiceMock },
         { provide: AutomationService, useValue: automationServiceMock },
-        { provide: BackendService, useValue: { activeBackend } },
+        { provide: BackendService, useValue: { activeBackend, activeConnectionRevision } },
         { provide: AppSettingsService, useValue: appSettingsServiceMock },
         { provide: SystemHealthService, useValue: systemHealthMock },
         { provide: UiStateService, useValue: uiStateMock },
@@ -229,6 +231,7 @@ describe('AppDetailComponent', () => {
     },
     { action: 'cancel' },
     { action: 'backend change' },
+    { action: 'connection revision change' },
     { action: 'quick run change' },
   ])(
     'emits the captured one-time resync only after a valid confirmation ($action, $flags)',
@@ -277,6 +280,7 @@ describe('AppDetailComponent', () => {
       expect(vi.mocked(dialog.open).mock.calls[0][1]?.data).toMatchObject({
         options: {
           backendName: 'Local',
+          backendRevision: 'revision',
           path1: '/local/$(os)',
           path2: 'drive:folder',
           dryRun,
@@ -284,6 +288,7 @@ describe('AppDetailComponent', () => {
         preference: 'newer',
       });
       if (action === 'backend change') activeBackend.set('NAS');
+      if (action === 'connection revision change') activeConnectionRevision.set('changed');
       if (action === 'quick run change') {
         fixture.componentRef.setInput('quickRun', { ...component.quickRun(), id: 'qr-b' });
       }
@@ -302,6 +307,7 @@ describe('AppDetailComponent', () => {
                   : { remoteName: 'drive', profileName: 'First', quickRunId: 'qr-a' }),
                 resync: {
                   backendName: 'Local',
+                  backendRevision: 'revision',
                   path1: '/local/$(os)',
                   path2: 'drive:folder',
                   dryRun,

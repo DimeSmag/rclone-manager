@@ -537,7 +537,7 @@ describe('PathInspectionService', () => {
       );
     });
 
-    it('checks the confirmed backend when preparing each bisync directory', async () => {
+    it('checks the confirmed connection revision when preparing each bisync directory', async () => {
       const rclone = { path1: '/local/source', path2: '/local/dest' };
       const changed = new Error('Backend selection changed');
       mockRemoteFileOps.makeDirectory
@@ -545,11 +545,11 @@ describe('PathInspectionService', () => {
         .mockRejectedValueOnce(changed);
 
       await expect(
-        service.createRequiredDirectoriesForOperation('bisync', rclone, 'Local')
+        service.createRequiredDirectoriesForOperation('bisync', rclone, 'Local', 'revision')
       ).rejects.toBe(changed);
       expect(mockRemoteFileOps.makeDirectory.mock.calls).toEqual([
-        ['/', 'home/user/path', undefined, undefined, 'Local'],
-        ['/', 'home/user/path', undefined, undefined, 'Local'],
+        ['/', 'home/user/path', undefined, undefined, 'Local', 'revision'],
+        ['/', 'home/user/path', undefined, undefined, 'Local', 'revision'],
       ]);
     });
 

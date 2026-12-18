@@ -53,6 +53,7 @@ describe('WizardState', () => {
   const nativeWindow = { label: 'dialog-wizard', listen: vi.fn(), close: vi.fn(), emit: vi.fn() };
   const showError = vi.fn();
   const activeBackend = signal('Local');
+  const activeConnectionRevision = signal('revision');
   const mountPluginMissing = signal(false);
   const mountPluginCheckSkipped = signal(false);
   const wizard = {
@@ -108,7 +109,7 @@ describe('WizardState', () => {
           provide: WizardService,
           useValue: { ...wizard, mountPluginMissing, mountPluginCheckSkipped },
         },
-        { provide: BackendService, useValue: { activeBackend } },
+        { provide: BackendService, useValue: { activeBackend, activeConnectionRevision } },
         { provide: RemoteFacadeService, useValue: { openRemoteInFiles } },
         {
           provide: NavigationDispatcherService,
@@ -192,6 +193,7 @@ describe('WizardState', () => {
     nativeWindow.emit.mockReset().mockResolvedValue(undefined);
     showError.mockReset();
     activeBackend.set('Local');
+    activeConnectionRevision.set('revision');
     openRemoteInFiles.mockReset();
     openQuickRunEditor.mockReset();
     openRemoteConfig.mockReset();
@@ -1275,7 +1277,7 @@ describe('WizardState', () => {
         start: vi.fn().mockReturnValue(started.promise),
         stop: vi.fn().mockReturnValue(stopped.promise),
         remove: vi.fn().mockReturnValue(removed.promise),
-        recoverPreview: vi.fn().mockReturnValueOnce(recovered.promise).mockResolvedValueOnce(true),
+        recoverPreview: vi.fn().mockReturnValue(recovered.promise),
       };
       wizard.preview.mockImplementation(
         WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
@@ -1320,83 +1322,111 @@ describe('WizardState', () => {
           expect(quickRuns.recoverPreview).toHaveBeenCalledExactlyOnceWith('temporary', preview)
         );
         expect(dialog.openDialogs).toContain(ref);
-        recovered.resolve(false);
-        await vi.waitFor(() => expect(state.preview().state).toBe('failed'));
-        expect(dialog.openDialogs).toContain(ref);
+        await state.apply();
+        expect(wizard.apply).not.toHaveBeenCalled();
+        expect(showError).not.toHaveBeenCalled();
         expect(quickRuns.remove).not.toHaveBeenCalled();
-        escape();
-        expect(quickRuns.recoverPreview).toHaveBeenCalledTimes(2);
+        recovered.resolve(false);
       }
 
       await running;
       await vi.waitFor(() => expect(dialog.openDialogs).not.toContain(ref));
+      if (!stopSucceeds) {
+        expect(showError).toHaveBeenCalledExactlyOnceWith(
+          'modals.bisyncResync.previewCancelFailed'
+        );
+        expect(state.previewBlocksStart()).toBe(true);
+        expect(wizard.apply).not.toHaveBeenCalled();
+      }
     }
   );
 
-  it('requires a fresh bisync target after a backend change on Review', async () => {
-    const component = await create();
-    component.chooseGoal('devices');
-    await settle();
-    component.chooseHomeFolder('Notes');
-    component.setRemotePath('old-folder');
-    toReview(component);
-    component.setInitialResyncMode('path2');
+  it.each([false, true])(
+    'requires a fresh bisync target after a connection change on Review (same name: %s)',
+    async sameName => {
+      const component = await create();
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      component.setRemotePath('old-folder');
+      toReview(component);
+      component.setInitialResyncMode('path2');
 
-    wizard.loadEnvironment.mockResolvedValueOnce({
-      ...ENV,
-      remotes: [{ name: 'drive', type: 'webdav' }],
-      home: '/nas',
-    });
-    activeBackend.set('NAS');
-    TestBed.tick();
-    expect(component.initialResyncMode()).toBe('path1');
-    expect(component.reviewTargetChanged()).toBe(true);
-    await component.runPreview();
-    await component.apply();
-    expect(wizard.preview).not.toHaveBeenCalled();
-    expect(wizard.apply).not.toHaveBeenCalled();
+      const pending = deferred<{ groups: [] }>();
+      wizard.preview.mockImplementationOnce((_input, _name, onStarted) => {
+        onStarted('preview-exec');
+        return pending.promise;
+      });
+      const running = component.runPreview();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
 
-    component.back();
-    expect(component.step()).toBe('when');
-    component.toReview();
-    expect(component.step()).toBe('where');
-    TestBed.tick();
-    await settle();
-    expect(wizard.loadEnvironment).toHaveBeenCalledTimes(2);
-    expect(component.remoteType()).toBe('webdav');
-    expect(component.localPath()).toBe('');
-    expect(component.remotePath()).toBe('');
-    expect(component.whereValid()).toBe(false);
-    toReview(component);
-    expect(component.step()).toBe('where');
+      wizard.loadEnvironment.mockResolvedValueOnce({
+        ...ENV,
+        remotes: [{ name: 'drive', type: 'webdav' }],
+        home: '/nas',
+      });
+      const backendName = sameName ? 'Local' : 'NAS';
+      activeBackend.set(backendName);
+      activeConnectionRevision.set('changed');
+      TestBed.tick();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      expect(component.initialResyncMode()).toBe('path1');
+      expect(component.reviewTargetChanged()).toBe(true);
+      await component.runPreview();
+      await component.apply();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      pending.resolve({ groups: [] });
+      await running;
+      expect(component.previewResult()).toBeNull();
 
-    component.setLocalPath('/nas/folder');
-    component.setRemotePath('new-folder');
-    wizard.verifyBisyncPaths.mockResolvedValueOnce(false);
-    await component.afterWhere();
-    expect(component.step()).toBe('where');
+      component.back();
+      expect(component.step()).toBe('when');
+      component.toReview();
+      expect(component.step()).toBe('where');
+      TestBed.tick();
+      await settle();
+      expect(wizard.loadEnvironment).toHaveBeenCalledTimes(2);
+      expect(component.remoteType()).toBe('webdav');
+      expect(component.localPath()).toBe('');
+      expect(component.remotePath()).toBe('');
+      expect(component.whereValid()).toBe(false);
+      toReview(component);
+      expect(component.step()).toBe('where');
 
-    wizard.verifyBisyncPaths.mockResolvedValueOnce(true);
-    await component.afterWhere();
-    expect(wizard.verifyBisyncPaths).toHaveBeenLastCalledWith('drive', '/nas/folder', 'new-folder');
-    expect(component.step()).toBe('when');
-    component.toReview();
-    expect(component.step()).toBe('review');
-    expect(component.reviewTargetChanged()).toBe(false);
-    await component.apply();
-    expect(wizard.apply).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({
-        resync: expect.objectContaining({
-          backendName: 'NAS',
-          path1: '/nas/folder',
-          path2: 'drive:new-folder',
-          mode: 'path1',
-        }),
-      })
-    );
-  });
+      component.setLocalPath('/nas/folder');
+      component.setRemotePath('new-folder');
+      wizard.verifyBisyncPaths.mockResolvedValueOnce(false);
+      await component.afterWhere();
+      expect(component.step()).toBe('where');
+
+      wizard.verifyBisyncPaths.mockResolvedValueOnce(true);
+      await component.afterWhere();
+      expect(wizard.verifyBisyncPaths).toHaveBeenLastCalledWith(
+        'drive',
+        '/nas/folder',
+        'new-folder'
+      );
+      expect(component.step()).toBe('when');
+      component.toReview();
+      expect(component.step()).toBe('review');
+      expect(component.reviewTargetChanged()).toBe(false);
+      await component.apply();
+      expect(wizard.apply).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          resync: expect.objectContaining({
+            backendName,
+            backendRevision: 'changed',
+            path1: '/nas/folder',
+            path2: 'drive:new-folder',
+            mode: 'path1',
+          }),
+        })
+      );
+    }
+  );
 
   it.each(['previewCancelFailed', 'previewCleanupFailed'] as const)(
     'allows recovery after %s and waits for it before starting again',
@@ -1557,6 +1587,7 @@ describe('WizardState', () => {
       expect.objectContaining({
         resync: {
           backendName: 'Local',
+          backendRevision: 'revision',
           path1: '/home/me/Notes',
           path2: 'drive:Notes',
           dryRun: false,

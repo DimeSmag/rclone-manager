@@ -3407,7 +3407,7 @@
       },
       "previewCancelling": "正在停止預覽…",
       "previewCancelFailed": "無法確認預覽是否已停止。請檢查工作狀態。",
-      "previewCleanupFailed": "無法移除暫時的預覽。請先檢查對應的快速執行，再重新設定。"
+      "previewCleanupFailed": "無法移除暫時的預覽。請在精靈中重試清理。"
     }
   },
   "nautilus": {
@@ -4117,7 +4117,7 @@
       "bisyncAborted": "雙向同步因錯誤停止。請檢查兩條路徑。如需重建檔案清單，請選擇「重新同步」執行一次。",
       "bisyncWorkdirUnavailable": "Android 上的雙向同步預設工作目錄無法使用。",
       "bisyncWorkdirCreateFailed": "無法在 Android 上建立雙向同步的預設工作目錄。",
-      "bisyncTargetChanged": "後端、路徑或模擬執行設定已變更。請檢查目前的設定並再次確認。"
+      "bisyncTargetChanged": "後端連線、路徑或模擬執行設定已變更。請檢查目前的設定並重新確認。"
     },
     "serve": {
       "remoteEmpty": "遠端連線名稱不能為空",

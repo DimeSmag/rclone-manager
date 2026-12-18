@@ -246,6 +246,7 @@ pub async fn update_backend(app: AppHandle, params: UpdateBackendParams) -> Resu
 
     let backend_manager = app.state::<BackendManager>();
     let settings_manager = app.state::<AppSettingsManager>();
+    let selection = backend_manager.switch_lock.lock().await;
 
     let existing = backend_manager.get(&params.name).await.ok_or_else(
         || crate::localized_error!("backendErrors.backend.notFound", "name" => params.name),
@@ -258,6 +259,7 @@ pub async fn update_backend(app: AppHandle, params: UpdateBackendParams) -> Resu
     );
     let backend = Backend {
         name: params.name.clone(),
+        connection_revision: String::new(),
         is_local: existing.is_local,
         is_auth_generated: credentials.is_auth_generated,
         host: params.host,
@@ -291,6 +293,7 @@ pub async fn update_backend(app: AppHandle, params: UpdateBackendParams) -> Resu
         // The old address's version, OS and status no longer describe this backend.
         backend_manager.clear_runtime_info(&params.name).await;
     }
+    drop(selection);
     if conn_changed && existing.is_local {
         info!(
             "Restarting engine — connection or credentials of '{}' changed",

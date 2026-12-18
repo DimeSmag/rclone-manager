@@ -25,7 +25,13 @@ describe('BisyncResyncModalComponent', () => {
           provide: MAT_DIALOG_DATA,
           useValue: {
             target: 'Daily',
-            options: { backendName: 'NAS', path1: '/local', path2: 'drive:folder', dryRun },
+            options: {
+              backendName: 'NAS',
+              backendRevision: 'revision',
+              path1: '/local',
+              path2: 'drive:folder',
+              dryRun,
+            },
             preference,
           },
         },

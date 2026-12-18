@@ -186,6 +186,7 @@ pub enum BisyncResyncMode {
 #[serde(rename_all = "camelCase")]
 pub struct BisyncResyncOptions {
     pub backend_name: String,
+    pub backend_revision: String,
     pub path1: String,
     pub path2: String,
     pub dry_run: bool,

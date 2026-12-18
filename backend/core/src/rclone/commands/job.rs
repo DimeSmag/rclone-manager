@@ -1382,6 +1382,7 @@ pub(crate) async fn stop_rclone_job_group(
 pub async fn stop_resync_execution(
     app: AppHandle,
     backend_name: String,
+    backend_revision: String,
     execute_id: String,
     remote_name: String,
     starter: Starter,
@@ -1389,7 +1390,11 @@ pub async fn stop_resync_execution(
 ) -> Result<(), String> {
     let manager = app.state::<BackendManager>();
     let lost = || crate::localized_error!("backendErrors.job.lost");
-    let backend = manager.get(&backend_name).await.ok_or_else(lost)?;
+    let backend = manager
+        .get(&backend_name)
+        .await
+        .filter(|backend| backend.connection_revision == backend_revision)
+        .ok_or_else(lost)?;
     let matches = |kind: &JobType, remote: &str, id: Option<&str>, source: Option<&Starter>| {
         kind == &JobType::Bisync
             && id == Some(execute_id.as_str())
@@ -1612,6 +1617,7 @@ mod tests {
                 .with_starter(Some(Starter::profile("Daily")));
         metadata.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
             backend_name: "Local".into(),
+            backend_revision: String::new(),
             path1: "/local".into(),
             path2: "drive:".into(),
             dry_run: false,

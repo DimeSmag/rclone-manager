@@ -108,7 +108,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (quit_rclone_engine, $crate::rclone::commands::system::quit_rclone_engine, []);
 
             // FILESYSTEM COMMANDS
-            (mkdir, $crate::rclone::commands::filesystem::mkdir, [remote: String, path: String, origin: Option<$crate::utils::types::origin::Origin>, group: Option<String>, backend_name: Option<String>]);
+            (mkdir, $crate::rclone::commands::filesystem::mkdir, [remote: String, path: String, origin: Option<$crate::utils::types::origin::Origin>, group: Option<String>, backend_name: Option<String>, backend_revision: Option<String>]);
             (cleanup, $crate::rclone::commands::filesystem::cleanup, [remote: String, path: Option<String>, origin: Option<$crate::utils::types::origin::Origin>, group: Option<String>]);
             (transfer, $crate::rclone::commands::filesystem::transfer, [items: Vec<$crate::rclone::commands::filesystem::FsItem>, dst_remote: String, dst_path: String, mode: $crate::rclone::commands::filesystem::TransferMode, origin: Option<$crate::utils::types::origin::Origin>, group: Option<String>, parent_job_id: Option<u64>, options: Option<serde_json::Value>]);
             (delete, $crate::rclone::commands::filesystem::delete, [items: Vec<$crate::rclone::commands::filesystem::FsItem>, origin: Option<$crate::utils::types::origin::Origin>, group: Option<String>]);
@@ -152,7 +152,7 @@ macro_rules! MASTER_COMMAND_LIST {
             (remove_rclone_backend_option, $crate::services::settings::rclone_backend::remove_rclone_backend_option, [block: String, option: String]);
 
             // REMOTE SETTINGS
-            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>, report_automation_error: Option<bool>]);
+            (save_remote_settings, $crate::services::settings::remote::manager::save_remote_settings, [remote_name: String, settings: serde_json::Value, backend_name: Option<String>, report_automation_error: Option<bool>, backend_revision: Option<String>]);
             (delete_remote_settings, $crate::services::settings::remote::manager::delete_remote_settings, [remote_name: String]);
 
             // BACKUP & RESTORE
@@ -195,7 +195,7 @@ macro_rules! MASTER_COMMAND_LIST {
             // JOBS
             (get_jobs, $crate::rclone::commands::job::get_jobs, []);
             (stop_job, $crate::rclone::commands::job::stop_job, [jobid: u64, backend_name: Option<String>]);
-            (stop_resync_execution, $crate::rclone::commands::job::stop_resync_execution, [backend_name: String, execute_id: String, remote_name: String, starter: $crate::utils::types::starter::Starter, start_confirmed: bool]);
+            (stop_resync_execution, $crate::rclone::commands::job::stop_resync_execution, [backend_name: String, backend_revision: String, execute_id: String, remote_name: String, starter: $crate::utils::types::starter::Starter, start_confirmed: bool]);
             (get_job_report, $crate::rclone::commands::job::get_job_report, [jobid: u64]);
             (get_job_stats, $crate::rclone::commands::job::get_job_stats, [jobid: u64, execute_id: Option<String>]);
             (delete_job, $crate::rclone::commands::job::delete_job, [jobid: u64]);
@@ -231,9 +231,9 @@ macro_rules! MASTER_COMMAND_LIST {
 
             // QUICK RUNS (FLOW WORKSPACE)
             (list_quick_runs, $crate::services::flow::quick_run::commands::list_quick_runs, []);
-            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>, report_automation_error: Option<bool>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>]);
+            (create_quick_run, $crate::services::flow::quick_run::commands::create_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput, backend_name: Option<String>, report_automation_error: Option<bool>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>]);
             (update_quick_run, $crate::services::flow::quick_run::commands::update_quick_run, [quick_run: $crate::services::flow::quick_run::types::QuickRunInput]);
-            (delete_quick_run, $crate::services::flow::quick_run::commands::delete_quick_run, [quick_run_id: String, backend_name: Option<String>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>]);
+            (delete_quick_run, $crate::services::flow::quick_run::commands::delete_quick_run, [quick_run_id: String, backend_name: Option<String>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, backend_revision: Option<String>]);
             (start_quick_run, $crate::services::flow::quick_run::commands::start_quick_run, [quick_run_id: String, resync: Option<$crate::utils::types::remotes::BisyncResyncOptions>, preview: Option<$crate::services::flow::quick_run::types::QuickRunPreview>, execute_id: Option<String>]);
             (stop_quick_run, $crate::services::flow::quick_run::commands::stop_quick_run, [quick_run_id: String, job_id: Option<u64>, backend_name: Option<String>, execute_id: Option<String>, wait_for_completion: Option<bool>]);
             (recover_quick_run_preview, $crate::services::flow::quick_run::commands::recover_quick_run_preview, [quick_run_id: String, preview: $crate::services::flow::quick_run::types::QuickRunPreview]);

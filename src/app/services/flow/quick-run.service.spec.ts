@@ -358,6 +358,7 @@ describe('QuickRunService', () => {
       invokeSpy.mockResolvedValue({ jobId: 42, executeId: 'exec-1' });
       const resync = {
         backendName: 'Local',
+        backendRevision: 'revision',
         path1: '/a',
         path2: 'drive:a',
         mode: 'path2',
@@ -437,6 +438,7 @@ describe('QuickRunService', () => {
       await expect(
         service.start('qr-1', {
           backendName: 'Local',
+          backendRevision: 'revision',
           path1: '/a',
           path2: 'drive:a',
           dryRun: false,

@@ -129,6 +129,7 @@ export class WizardState {
   private readonly service = inject(WizardService);
   private readonly backend = inject(BackendService);
   private readonly whereBackend = signal(this.backend.activeBackend());
+  private readonly whereBackendRevision = signal(this.backend.activeConnectionRevision());
   private readonly reselectBisyncTarget = signal(false);
   private readonly checkingPaths = signal(false);
   private validateNewBisyncTarget = false;
@@ -368,6 +369,8 @@ export class WizardState {
       p.firstRunResync &&
       (this.reselectBisyncTarget() ||
         this.whereBackend() !== this.backend.activeBackend() ||
+        !this.whereBackendRevision() ||
+        this.whereBackendRevision() !== this.backend.activeConnectionRevision() ||
         !this.remotes().some(remote => remote.name === this.remoteName()))
     )
       return false;
@@ -539,10 +542,14 @@ export class WizardState {
   // ── Preview and result ───────────────────────────────────────────────────
   readonly initialResyncMode = signal<BisyncResyncMode>('path1');
   readonly reviewBackend = signal(this.backend.activeBackend());
+  private readonly reviewBackendRevision = signal(this.backend.activeConnectionRevision());
   readonly reviewTargetChanged = computed(
     () =>
       this.reviewBackend() !== this.backend.activeBackend() ||
-      (!!this.plan()?.firstRunResync && this.reselectBisyncTarget())
+      (!!this.plan()?.firstRunResync &&
+        (this.reselectBisyncTarget() ||
+          !this.reviewBackendRevision() ||
+          this.reviewBackendRevision() !== this.backend.activeConnectionRevision()))
   );
   private previewAbort?: AbortController;
   private previewTask?: Promise<void>;
@@ -657,10 +664,11 @@ export class WizardState {
     effect(() => {
       const step = this.step();
       const backend = this.backend.activeBackend();
+      const revision = this.backend.activeConnectionRevision();
       if (
         (step === 'where' || step === 'when' || step === 'review') &&
         this.plan()?.firstRunResync &&
-        backend !== this.whereBackend()
+        (backend !== this.whereBackend() || revision !== this.whereBackendRevision())
       ) {
         this.initialResyncMode.set('path1');
         this.reselectBisyncTarget.set(true);
@@ -672,7 +680,7 @@ export class WizardState {
         !this.isLoading() &&
         !this.loadFailed()
       ) {
-        untracked(() => void this.reloadBisyncTarget(backend));
+        untracked(() => void this.reloadBisyncTarget());
       }
       if (step === 'review' && (this.reviewTargetChanged() || this.settingsOpen())) {
         untracked(() => void this.cancelPreview());
@@ -717,15 +725,17 @@ export class WizardState {
 
   async load(): Promise<void> {
     if (this.step() === 'where' && this.reselectBisyncTarget()) {
-      await this.reloadBisyncTarget(this.backend.activeBackend());
+      await this.reloadBisyncTarget();
       return;
     }
     this.isLoading.set(true);
     this.loadFailed.set(false);
     const backend = this.backend.activeBackend();
+    const revision = this.backend.activeConnectionRevision();
     try {
       const env = await this.service.loadEnvironment();
       this.whereBackend.set(backend);
+      this.whereBackendRevision.set(revision);
       this.reselectBisyncTarget.set(false);
       this.env.set(env);
       const resume = this.data?.resume;
@@ -911,7 +921,9 @@ export class WizardState {
     });
   }
 
-  private async reloadBisyncTarget(backend: string): Promise<void> {
+  private async reloadBisyncTarget(): Promise<void> {
+    const backend = this.backend.activeBackend();
+    const revision = this.backend.activeConnectionRevision();
     this.isLoading.set(true);
     this.loadFailed.set(false);
     this.whereToken++;
@@ -919,8 +931,14 @@ export class WizardState {
     this.selectRemote('');
     try {
       const env = await this.service.loadEnvironment();
-      if (backend !== this.backend.activeBackend() || this.closed) return;
+      if (
+        backend !== this.backend.activeBackend() ||
+        revision !== this.backend.activeConnectionRevision() ||
+        this.closed
+      )
+        return;
       this.whereBackend.set(backend);
+      this.whereBackendRevision.set(revision);
       this.env.set(env);
       this.selectRemote(env.remotes[0]?.name ?? '');
       this.validateNewBisyncTarget = true;
@@ -1089,6 +1107,7 @@ export class WizardState {
   async afterWhere(): Promise<void> {
     if (!this.whereValid()) return;
     const backend = this.backend.activeBackend();
+    const revision = this.backend.activeConnectionRevision();
     if (this.plan()?.firstRunResync && this.validateNewBisyncTarget) {
       const remote = this.remoteName();
       const localPath = this.localPath();
@@ -1098,6 +1117,7 @@ export class WizardState {
         const valid = await this.service.verifyBisyncPaths(remote, localPath, remotePath);
         if (
           backend !== this.backend.activeBackend() ||
+          revision !== this.backend.activeConnectionRevision() ||
           this.step() !== 'where' ||
           remote !== this.remoteName() ||
           localPath !== this.localPath() ||
@@ -1122,6 +1142,7 @@ export class WizardState {
     }
     void this.cancelPreview();
     this.reviewBackend.set(backend);
+    this.reviewBackendRevision.set(revision);
     this.step.set(this.hasWhen() ? 'when' : 'review');
   }
 
@@ -1134,6 +1155,7 @@ export class WizardState {
     if (!this.scheduleValid()) return;
     void this.cancelPreview();
     this.reviewBackend.set(this.backend.activeBackend());
+    this.reviewBackendRevision.set(this.backend.activeConnectionRevision());
     this.step.set('review');
   }
 
@@ -1255,11 +1277,13 @@ export class WizardState {
   }
 
   private initialResync(input: QuickRunInput, dryRun: boolean): BisyncResyncOptions | undefined {
-    if (!this.plan()?.firstRunResync) return undefined;
+    const backendRevision = this.reviewBackendRevision();
+    if (!this.plan()?.firstRunResync || !backendRevision) return undefined;
     const { path1, path2 } = input.config.rclone;
     if (typeof path1 !== 'string' || typeof path2 !== 'string') return undefined;
     return {
       backendName: this.reviewBackend(),
+      backendRevision,
       path1,
       path2,
       dryRun,
@@ -1340,7 +1364,7 @@ export class WizardState {
   private previewFailure(error: unknown): PreviewState {
     console.error('[Wizard] The dry run failed:', error);
     if (!(error instanceof WizardPreviewError)) return { state: 'failed' };
-    if (this.closing || this.closed || this.step() !== 'review' || this.settingsOpen()) {
+    if (!this.closing && (this.closed || this.step() !== 'review' || this.settingsOpen())) {
       this.notifications.showError(this.translate.instant(error.message));
     }
     return { state: 'failed', error };
@@ -1562,8 +1586,12 @@ export class WizardState {
     if (this.previewAbort) await this.cancelPreview();
     else if (this.previewTask) await this.previewTask;
     if (this.previewBlocksStart()) await this.recoverPreview();
+    const preview = this.preview();
     this.closing = false;
-    if (this.previewBlocksStart()) return;
+    if (preview.state === 'failed' && preview.error) {
+      this.notifications.showError(this.translate.instant(preview.error.message));
+      if (!preview.error.awaitingStop) return;
+    }
     this.closed = true;
     if (this.closeStandalone) this.closeStandalone();
     else this.dialogRef.close();

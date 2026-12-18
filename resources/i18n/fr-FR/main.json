@@ -3446,7 +3446,7 @@
       },
       "previewCancelling": "Arrêt de la simulation…",
       "previewCancelFailed": "Impossible de confirmer l’arrêt de la simulation. Vérifiez l’état de la tâche.",
-      "previewCleanupFailed": "Impossible de supprimer la simulation temporaire. Vérifiez l’exécution rapide avant de reprendre la configuration."
+      "previewCleanupFailed": "Impossible de supprimer la simulation temporaire. Réessayez de la supprimer dans l’assistant."
     }
   },
   "nautilus": {
@@ -4188,7 +4188,7 @@
       "bisyncAborted": "La synchronisation bidirectionnelle s’est arrêtée à la suite d’une erreur. Vérifiez les deux chemins. Si vous devez reconstruire les listes de fichiers, choisissez « Resynchroniser » pour une seule exécution.",
       "bisyncWorkdirUnavailable": "Le dossier de travail par défaut de Bisync n’est pas disponible sur Android.",
       "bisyncWorkdirCreateFailed": "Impossible de créer le dossier de travail par défaut de Bisync sur Android.",
-      "bisyncTargetChanged": "Le serveur, les chemins ou le réglage de simulation ont changé. Vérifiez les paramètres actuels et confirmez à nouveau."
+      "bisyncTargetChanged": "La connexion au serveur, les chemins ou le réglage de simulation ont changé. Vérifiez les réglages actuels, puis confirmez à nouveau."
     },
     "serve": {
       "remoteEmpty": "Nom du dépôt distant ne peut pas être vide",

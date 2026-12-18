@@ -506,6 +506,7 @@ describe('WizardService', () => {
         let finishStop!: (stopped: boolean) => void;
         const request = {
           backendName: 'Local',
+          backendRevision: 'revision',
           path1: '/a',
           path2: 'drive:a',
           dryRun: false,
@@ -535,6 +536,13 @@ describe('WizardService', () => {
             { ...request, dryRun: true },
             preview
           )
+        );
+        expect(save).toHaveBeenCalledWith(
+          expect.anything(),
+          'Local',
+          true,
+          preview,
+          request.backendRevision
         );
         abort.abort();
         resolveStart({ executeId: 'exec-1', jobId: 7 });
@@ -587,7 +595,13 @@ describe('WizardService', () => {
 
       getJobReport.mockRejectedValue(new Error('gone'));
       const copy = await service.preview(input(), 'p', undefined, {
-        resync: { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: true },
+        resync: {
+          backendName: 'Local',
+          backendRevision: 'revision',
+          path1: '/a',
+          path2: 'drive:a',
+          dryRun: true,
+        },
       });
       expect(copy?.counts.transfers).toBe(2);
       expect(start.mock.calls).toEqual([
@@ -710,6 +724,7 @@ describe('WizardService', () => {
 
     const resync = {
       backendName: 'Local',
+      backendRevision: 'revision',
       path1: '/a',
       path2: 'drive:a',
       dryRun: false,
@@ -733,7 +748,13 @@ describe('WizardService', () => {
 
         const result = await service.apply(bisync, plan, { resync });
 
-        expect(save).toHaveBeenCalledExactlyOnceWith(bisync, 'Local', true);
+        expect(save).toHaveBeenCalledExactlyOnceWith(
+          bisync,
+          'Local',
+          true,
+          undefined,
+          resync.backendRevision
+        );
         expect(start).toHaveBeenCalledExactlyOnceWith(
           'qr-1',
           resync,
@@ -752,10 +773,44 @@ describe('WizardService', () => {
 
       await expect(service.apply(bisync, plan, { resync })).resolves.toBeNull();
       expect(activeBackend()).toBe('NAS');
-      expect(createDirs).toHaveBeenCalledExactlyOnceWith('bisync', bisync.config.rclone, 'Local');
-      expect(save).toHaveBeenCalledExactlyOnceWith(bisync, 'Local', true);
+      expect(createDirs).toHaveBeenCalledExactlyOnceWith(
+        'bisync',
+        bisync.config.rclone,
+        'Local',
+        resync.backendRevision
+      );
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        bisync,
+        'Local',
+        true,
+        undefined,
+        resync.backendRevision
+      );
       expect(start).not.toHaveBeenCalled();
     });
+
+    it.each(['quick_run', 'profile'] as const)(
+      'leaves the %s unsaved when folder preparation rejects the confirmed revision',
+      async destination => {
+        const plan = resolvePlan('devices', {});
+        if (!plan) throw new Error('no plan');
+        const changed = new Error('backendErrors.operations.bisyncTargetChanged');
+        createDirs.mockRejectedValueOnce(changed);
+
+        await expect(service.apply(bisync, plan, { destination, resync })).rejects.toBe(changed);
+        expect(activeBackend()).toBe('Local');
+        expect(createDirs).toHaveBeenCalledExactlyOnceWith(
+          'bisync',
+          bisync.config.rclone,
+          'Local',
+          resync.backendRevision
+        );
+        expect(save).not.toHaveBeenCalled();
+        expect(saveRemoteSettings).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        expect(startProfileBatch).not.toHaveBeenCalled();
+      }
+    );
 
     it.each(['quick_run', 'profile'] as const)(
       'keeps the saved %s when refreshing automations fails after the write',
@@ -771,6 +826,7 @@ describe('WizardService', () => {
 
         expect(result).toEqual({
           backendName: 'Local',
+          backendRevision: resync.backendRevision,
           destination,
           name: bisync.name,
           ...(destination === 'quick_run' ? { quickRun } : {}),
@@ -827,6 +883,7 @@ describe('WizardService', () => {
         await service.undo(result, 'drive', 'bisync');
         expect(invoke).toHaveBeenLastCalledWith('stop_resync_execution', {
           backendName: 'Local',
+          backendRevision: resync.backendRevision,
           executeId,
           remoteName: 'drive',
           starter:
@@ -839,10 +896,17 @@ describe('WizardService', () => {
           expect(saveRemoteSettings).toHaveBeenLastCalledWith(
             'drive',
             { bisyncConfigs: {} },
-            'Local'
+            'Local',
+            false,
+            resync.backendRevision
           );
         } else {
-          expect(remove).toHaveBeenCalledExactlyOnceWith('qr-1', 'Local');
+          expect(remove).toHaveBeenCalledExactlyOnceWith(
+            'qr-1',
+            'Local',
+            undefined,
+            resync.backendRevision
+          );
         }
       }
     );
@@ -953,7 +1017,13 @@ describe('WizardService', () => {
 
       await service.apply(input(), plan, {
         startOnLogin: true,
-        resync: { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: false },
+        resync: {
+          backendName: 'Local',
+          backendRevision: 'revision',
+          path1: '/a',
+          path2: 'drive:a',
+          dryRun: false,
+        },
       });
 
       expect(start).toHaveBeenCalledExactlyOnceWith('qr-1');
@@ -1109,7 +1179,8 @@ describe('WizardService', () => {
             bisyncConfigs: { 'Drive backup': bisync.config },
           },
           'Local',
-          true
+          true,
+          resync.backendRevision
         );
         expect(startProfileBatch).toHaveBeenCalledExactlyOnceWith('Bisync', {
           remoteName: 'drive',
@@ -1135,7 +1206,8 @@ describe('WizardService', () => {
             'drive',
             { bisyncConfigs: { 'Drive backup': bisync.config } },
             'Local',
-            true
+            true,
+            resync.backendRevision
           );
           activeBackend.set('NAS');
           getRemoteSettings.mockResolvedValue({

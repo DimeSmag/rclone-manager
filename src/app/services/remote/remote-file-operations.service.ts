@@ -408,7 +408,8 @@ export class RemoteFileOperationsService extends TauriBaseService {
     path: string,
     source?: Origin,
     group?: string,
-    backendName?: string
+    backendName?: string,
+    backendRevision?: string
   ): Promise<void> {
     return this.invokeCommand<void>('mkdir', {
       remote,
@@ -416,6 +417,7 @@ export class RemoteFileOperationsService extends TauriBaseService {
       origin: source,
       group,
       ...(backendName && { backendName }),
+      ...(backendRevision && { backendRevision }),
     });
   }
 

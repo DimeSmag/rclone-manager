@@ -998,11 +998,13 @@ async fn submit_transfer_batch_inner(
 
 pub(crate) fn validate_bisync_target(
     request: &BisyncResyncOptions,
+    backend: &Backend,
     common: &CommonConfigParams,
     dry_run: bool,
 ) -> Result<(), String> {
     let (sources, dest) = &common.unexpanded_paths;
-    if sources.as_slice() != [request.path1.as_str()]
+    if request.backend_revision != backend.connection_revision
+        || sources.as_slice() != [request.path1.as_str()]
         || dest.as_deref() != Some(request.path2.as_str())
         || dry_run != request.dry_run
     {
@@ -1073,7 +1075,7 @@ pub(crate) async fn start_resolved_profile_batch(
                 crate::localized_error!("backendErrors.request.failed", "error" => "Backend selection changed"),
             );
         }
-        validate_bisync_target(resync, &common, dry_run)?;
+        validate_bisync_target(resync, &backend, &common, dry_run)?;
     }
 
     // A changed folder of one source has to be synced with the same folder of every other
@@ -1388,6 +1390,7 @@ mod batch_tests {
             let cache = manager.job_cache_for("Fixture");
             let app = AppHandle::default();
             app.manage(settings);
+            let backend_revision = manager.get_active().await.connection_revision;
             app.manage(manager);
             app.manage(AutomationsCache::new());
             app.manage(RcloneState::new(
@@ -1454,6 +1457,7 @@ mod batch_tests {
                         profile_name: "Daily".into(),
                         resync: explicit.then(|| BisyncResyncOptions {
                             backend_name: "Fixture".into(),
+                            backend_revision: backend_revision.clone(),
                             path1: "drive:folder".into(),
                             path2: "/target".into(),
                             dry_run,
@@ -1550,6 +1554,7 @@ mod batch_tests {
         let mut metadata = metadata.with_execute_id(Some("lost-reply".into()));
         metadata.resync = Some(BisyncResyncOptions {
             backend_name: "Original".into(),
+            backend_revision: String::new(),
             path1: "drive:folder".into(),
             path2: "/target".into(),
             dry_run: false,
@@ -1644,10 +1649,12 @@ mod batch_tests {
                 .is_empty()
         );
 
+        let revision = manager.get("Original").await.unwrap().connection_revision;
         let stop = || {
             stop_resync_execution(
                 fixture.app.clone(),
                 "Original".into(),
+                revision.clone(),
                 "lost-reply".into(),
                 "drive".into(),
                 starter.clone(),
@@ -1676,7 +1683,7 @@ mod batch_tests {
         use crate::services::settings::{AppSettingsManager, schema::AppSettings};
         use tokio::sync::oneshot;
 
-        for reached_rclone in [true, false] {
+        for (restarted, has_job) in [(false, true), (false, false), (true, true), (true, false)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let backend = Backend::new_remote(
                 "Fixture",
@@ -1702,7 +1709,7 @@ mod batch_tests {
                     .unwrap();
             let manager = BackendManager::new();
             manager
-                .add(&settings, backend, Default::default())
+                .add(&settings, backend.clone(), Default::default())
                 .await
                 .unwrap();
             manager.switch_to(&settings, "Fixture").await.unwrap();
@@ -1718,6 +1725,7 @@ mod batch_tests {
             let cache = manager.job_cache_for("Fixture");
             let app = AppHandle::default();
             app.manage(settings);
+            let backend_revision = manager.get_active().await.connection_revision;
             app.manage(manager);
             app.manage(AutomationsCache::new());
             app.manage(RuntimeTasks::default());
@@ -1736,6 +1744,7 @@ mod batch_tests {
             };
             let resync = || BisyncResyncOptions {
                 backend_name: "Fixture".into(),
+                backend_revision: backend_revision.clone(),
                 path1: "drive:folder".into(),
                 path2: "/target".into(),
                 dry_run: true,
@@ -1757,6 +1766,7 @@ mod batch_tests {
                     Some("Fixture".into()),
                     Some(true),
                     preview,
+                    Some(backend_revision.clone()),
                 )
             };
             let permanent = create(input.clone(), None).await.unwrap().quick_run.id;
@@ -1825,7 +1835,7 @@ mod batch_tests {
             let manager = app.state::<BackendManager>();
             let previews = manager.preview_runs_for("Fixture");
             assert_eq!(
-                previews.lock().await.active["preview-exec"].config["rclone"]["path2"],
+                previews.lock().await.active["preview-exec"].record.config["rclone"]["path2"],
                 "/target"
             );
             assert!(
@@ -1857,7 +1867,7 @@ mod batch_tests {
             let (submitted, submission_started) = oneshot::channel();
             let (release_submission, submission_released) = oneshot::channel();
             let server = crate::utils::spawn(async move {
-                let group = if reached_rclone {
+                let group = if has_job || restarted {
                     let (stream, path, _) = read_rpc(&listener).await;
                     assert_eq!(path, "/operations/stat");
                     respond(stream, "200 OK", json!({"item": {"IsDir": true}})).await;
@@ -1889,18 +1899,19 @@ mod batch_tests {
                 .await;
                 let (stream, path, _) = read_rpc(&listener).await;
                 assert_eq!(path, "/job/list");
-                let running = if group.is_some() {
-                    json!([7])
-                } else {
-                    json!([])
-                };
+                let ids = if has_job { json!([7]) } else { json!([]) };
                 respond(
                     stream,
                     "200 OK",
-                    json!({"runningIds": running, "executeId": "rclone-session"}),
+                    if restarted {
+                        json!({"jobids": ids, "executeId": "rclone-session"})
+                    } else {
+                        json!({"runningIds": ids, "executeId": "rclone-session"})
+                    },
                 )
                 .await;
-                if let Some(group) = group {
+                if has_job {
+                    let group = group.unwrap();
                     let (stream, path, body) = read_rpc(&listener).await;
                     assert_eq!(path, "/job/batch");
                     assert_eq!(body["inputs"], json!([{"_path": "job/status", "jobid": 7}]));
@@ -1929,7 +1940,7 @@ mod batch_tests {
             tokio::time::timeout(Duration::from_secs(7), async {
                 let recovery = recover_quick_run_preview(app.clone(), temporary.clone(), preview());
                 tokio::pin!(recovery);
-                if reached_rclone {
+                if has_job || restarted {
                     let start = crate::utils::spawn(start_quick_run(
                         app.clone(), temporary.clone(), Some(resync()), Some(preview()), None
                     ));
@@ -1950,6 +1961,29 @@ mod batch_tests {
                 assert!(cache.get_jobs().await.is_empty());
                 assert!(recovery.await.is_err());
                 assert!(previews.lock().await.active.contains_key("preview-exec"));
+                if restarted {
+                    let restarted_app = AppHandle::default();
+                    let restarted_manager = BackendManager::new();
+                    restarted_manager.add(settings.inner(), backend, Default::default()).await.unwrap();
+                    let registry = restarted_manager.preview_runs_for("Fixture");
+                    assert!(registry.lock().await.active.is_empty());
+                    restarted_app.manage(restarted_manager);
+                    restarted_app.manage(RcloneState::new(
+                        reqwest::Client::new(),
+                        Arc::new(RoutingTransport::new(restarted_app.clone())),
+                    ));
+                    let recovery = recover_quick_run_preview(restarted_app, temporary.clone(), preview()).await;
+                    if has_job {
+                        recovery.unwrap();
+                        assert_eq!(registry.lock().await.recovered["preview-exec"], temporary);
+                    } else {
+                        assert_eq!(recovery.unwrap_err(), crate::localized_error!("backendErrors.job.lost"));
+                        assert!(registry.lock().await.recovered.is_empty());
+                    }
+                    let listener = server.await.unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
+                    return;
+                }
                 recover_quick_run_preview(app.clone(), temporary.clone(), preview()).await.unwrap();
                 assert!(!previews.lock().await.active.contains_key("preview-exec"));
                 // A delayed start cannot use the record after recovery has released the lock.
@@ -1977,15 +2011,50 @@ mod batch_tests {
         use crate::services::flow::quick_run::{commands::start_quick_run, types::QuickRun};
         use crate::services::settings::{AppSettingsManager, schema::AppSettings};
 
-        let mut runner = BatchBackend::new(vec![], false).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            Backend::new_remote("NAS", "127.0.0.1", listener.local_addr().unwrap().port());
+        let (record, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = crate::utils::spawn(async move {
+            loop {
+                let (stream, path, body) = read_rpc(&listener).await;
+                let (status, response) = match path.as_str() {
+                    "/operations/stat" => ("200 OK", json!({"item": {"IsDir": true}})),
+                    _ => (
+                        "500 Internal Server Error",
+                        json!({"error": "batch captured"}),
+                    ),
+                };
+                record.send((path, body)).unwrap();
+                respond(stream, status, response).await;
+            }
+        });
         let directory = tempfile::tempdir().unwrap();
         let settings: AppSettingsManager = rcman::SettingsManager::builder("bisync-test", "1.0.0")
             .with_config_dir(directory.path())
             .with_schema::<AppSettings>()
             .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
-            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs"))
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("workflows").with_profiles())
             .build()
             .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend, Default::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "NAS").await.unwrap();
+        manager
+            .set_runtime_info(
+                "NAS",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let backend = manager.get_active().await;
         let config = json!({"app": {}, "rclone": {
             "path1": "drive:$(os)", "path2": "/target", "dry_run": false
         }});
@@ -2014,7 +2083,16 @@ mod batch_tests {
                 )
                 .unwrap();
         }
-        runner.app.manage(settings);
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(RcloneState::new(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
 
         let params = ProfileParams {
             remote_name: "drive".into(),
@@ -2027,7 +2105,8 @@ mod batch_tests {
             resync: None,
         };
         let request = BisyncResyncOptions {
-            backend_name: "Local".into(),
+            backend_name: backend.name.clone(),
+            backend_revision: backend.connection_revision.clone(),
             path1: "drive:$(os)".into(),
             path2: "/target".into(),
             dry_run: false,
@@ -2036,7 +2115,7 @@ mod batch_tests {
         for (request, error) in [
             (
                 BisyncResyncOptions {
-                    backend_name: "NAS".into(),
+                    backend_name: "Local".into(),
                     ..request.clone()
                 },
                 "Backend selection changed",
@@ -2068,23 +2147,18 @@ mod batch_tests {
                 ..params.clone()
             };
             assert!(
-                start_profile_batch(runner.app.clone(), OperationType::Bisync, profile)
+                start_profile_batch(app.clone(), OperationType::Bisync, profile)
                     .await
                     .unwrap_err()
                     .contains(error)
             );
             assert!(
-                start_quick_run(
-                    runner.app.clone(),
-                    "bisync".into(),
-                    Some(request),
-                    None,
-                    None
-                )
-                .await
-                .unwrap_err()
-                .contains(error)
+                start_quick_run(app.clone(), "bisync".into(), Some(request), None, None)
+                    .await
+                    .unwrap_err()
+                    .contains(error)
             );
+            assert!(requests.try_recv().is_err());
         }
         for source in [Origin::Automation, Origin::Startup, Origin::Workflow] {
             let denied = ProfileParams {
@@ -2093,7 +2167,7 @@ mod batch_tests {
                 ..params.clone()
             };
             assert!(
-                start_profile_batch(runner.app.clone(), OperationType::Bisync, denied)
+                start_profile_batch(app.clone(), OperationType::Bisync, denied)
                     .await
                     .unwrap_err()
                     .contains("invalidFlags")
@@ -2104,29 +2178,29 @@ mod batch_tests {
             ..params
         };
         let different_backend = ProfileParams {
-            backend_name: Some("NAS".into()),
+            backend_name: Some("Local".into()),
             ..confirmed.clone()
         };
         assert_eq!(
-            start_profile_batch(runner.app.clone(), OperationType::Bisync, different_backend)
+            start_profile_batch(app.clone(), OperationType::Bisync, different_backend)
                 .await
                 .unwrap_err(),
             invalid_option("resync")
         );
         assert!(
-            start_profile_batch(runner.app.clone(), OperationType::Sync, confirmed.clone())
+            start_profile_batch(app.clone(), OperationType::Sync, confirmed.clone())
                 .await
                 .unwrap_err()
                 .contains("invalidFlags")
         );
         assert!(
-            mount_remote_profile(runner.app.clone(), confirmed.clone())
+            mount_remote_profile(app.clone(), confirmed.clone())
                 .await
                 .unwrap_err()
                 .contains("invalidFlags")
         );
         assert!(
-            start_serve_profile(runner.app.clone(), confirmed)
+            start_serve_profile(app.clone(), confirmed.clone())
                 .await
                 .err()
                 .unwrap()
@@ -2134,36 +2208,482 @@ mod batch_tests {
         );
         for id in ["mount", "serve"] {
             assert!(
-                start_quick_run(
-                    runner.app.clone(),
-                    id.into(),
-                    Some(request.clone()),
-                    None,
-                    None
-                )
-                .await
-                .unwrap_err()
-                .contains("invalidFlags")
+                start_quick_run(app.clone(), id.into(), Some(request.clone()), None, None)
+                    .await
+                    .unwrap_err()
+                    .contains("invalidFlags")
             );
         }
-        let qr = crate::services::automation::runtime::quick_run(&runner.app, "bisync").unwrap();
+        let qr = crate::services::automation::runtime::quick_run(&app, "bisync").unwrap();
         let workflow =
             crate::utils::types::starter::WorkflowRun::new("wf", "Workflow", "node", vec![]);
         assert!(
             crate::services::flow::quick_run::commands::start_quick_run_snapshot(
-                runner.app.clone(),
-                runner.backend.clone(),
+                app.clone(),
+                backend.clone(),
                 qr,
                 Some(workflow),
                 None,
-                Some(request),
+                Some(request.clone()),
                 false,
             )
             .await
             .unwrap_err()
             .contains("invalidFlags")
         );
-        assert!(runner.requests().await.is_empty());
+        assert!(requests.try_recv().is_err());
+
+        let manager = app.state::<BackendManager>();
+        manager.update("NAS", backend.clone()).await.unwrap();
+        assert_eq!(
+            manager.get_active().await.connection_revision,
+            request.backend_revision
+        );
+        manager
+            .update(
+                "NAS",
+                Backend {
+                    config_path: Some("/changed.conf".into()),
+                    ..backend
+                },
+            )
+            .await
+            .unwrap();
+        let changed = manager.get_active().await;
+        assert_ne!(changed.connection_revision, request.backend_revision);
+        let start_profile = |resync| {
+            start_profile_batch(
+                app.clone(),
+                OperationType::Bisync,
+                ProfileParams {
+                    resync: Some(resync),
+                    ..confirmed.clone()
+                },
+            )
+        };
+        let start_quick =
+            |resync| start_quick_run(app.clone(), "bisync".into(), Some(resync), None, None);
+        let target_changed =
+            crate::localized_error!("backendErrors.operations.bisyncTargetChanged");
+        assert_eq!(
+            start_profile(request.clone()).await.unwrap_err(),
+            target_changed
+        );
+        assert_eq!(
+            start_quick(request.clone()).await.unwrap_err(),
+            target_changed
+        );
+        assert!(requests.try_recv().is_err());
+
+        let scoped = |mut args: Value| {
+            args["backendName"] = json!(&request.backend_name);
+            args["backendRevision"] = json!(&request.backend_revision);
+            args
+        };
+        let settings = app.state::<AppSettingsManager>();
+        let remotes = settings.sub_settings("remotes").unwrap();
+        let saved_remote = remotes.get_value("drive").unwrap();
+        let presets = settings.sub_settings("quick_runs").unwrap();
+        let preset_ids = presets.list().unwrap();
+        for (command, args) in [
+            ("mkdir", json!({"remote": "/", "path": "unconfirmed"})),
+            (
+                "save_remote_settings",
+                json!({"remoteName": "drive", "settings": {"bisyncConfigs": {}}}),
+            ),
+            (
+                "create_quick_run",
+                json!({"quickRun": {
+                    "name": "Unconfirmed", "operationType": "bisync", "remoteName": "drive", "config": config,
+                }}),
+            ),
+            ("delete_quick_run", json!({"quickRunId": "bisync"})),
+        ] {
+            assert_eq!(
+                crate::app::dispatch::bridge_dispatch(&app, command, scoped(args))
+                    .await
+                    .unwrap_err(),
+                json!(target_changed),
+                "{command}"
+            );
+        }
+        assert_eq!(remotes.get_value("drive").unwrap(), saved_remote);
+        assert_eq!(presets.list().unwrap(), preset_ids);
+        assert!(
+            requests.try_recv().is_err(),
+            "stale setup must not send mkdir"
+        );
+
+        // The same commands reach this listener when the confirmation matches.
+        let current = BisyncResyncOptions {
+            backend_revision: changed.connection_revision,
+            ..request
+        };
+        assert!(
+            start_profile(current.clone())
+                .await
+                .unwrap_err()
+                .contains("batch captured")
+        );
+        assert!(
+            start_quick(current)
+                .await
+                .unwrap_err()
+                .contains("batch captured")
+        );
+        let submitted = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(|(path, _)| path == "/job/batch")
+            .count();
+        assert_eq!(submitted, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wizard_stops_a_started_preview_on_its_original_connection_after_an_edit() {
+        use crate::rclone::commands::job::stop_resync_execution;
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::flow::quick_run::{
+            commands::{
+                create_quick_run, recover_quick_run_preview, start_quick_run, stop_quick_run,
+            },
+            types::{QuickRunInput, QuickRunPreview},
+        };
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+
+        let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            Backend::new_remote("NAS", "127.0.0.1", original.local_addr().unwrap().port());
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("preview-owner", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend, Default::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "NAS").await.unwrap();
+        manager
+            .set_runtime_info(
+                "NAS",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let owner = manager.get_active().await;
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(AutomationsCache::new());
+        app.manage(RcloneState::new(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+        let preview = QuickRunPreview {
+            backend_name: "NAS".into(),
+            execute_id: "preview-exec".into(),
+        };
+        let input = QuickRunInput {
+            id: None,
+            name: "Preview".into(),
+            description: None,
+            operation_type: OperationType::Bisync,
+            remote_name: "drive".into(),
+            config: json!({"rclone": {"path1": "drive:folder", "path2": "/target", "dry_run": true}}),
+        };
+        let record = create_quick_run(
+            app.clone(),
+            input,
+            None,
+            None,
+            Some(preview.clone()),
+            Some(owner.connection_revision.clone()),
+        )
+        .await
+        .unwrap()
+        .quick_run;
+        let resync = BisyncResyncOptions {
+            backend_name: "NAS".into(),
+            backend_revision: owner.connection_revision.clone(),
+            path1: "drive:folder".into(),
+            path2: "/target".into(),
+            dry_run: true,
+            mode: None,
+        };
+        let replacement_port = replacement.local_addr().unwrap().port();
+        let (unexpected, mut traffic) = tokio::sync::mpsc::unbounded_channel();
+        let other_server = crate::utils::spawn(async move {
+            loop {
+                let (stream, path, _) = read_rpc(&replacement).await;
+                unexpected.send(path).unwrap();
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"runningIds": [], "jobids": [], "executeId": "replacement"}),
+                )
+                .await;
+            }
+        });
+        let (stopped, mut stop_requests) = tokio::sync::mpsc::unbounded_channel();
+        let original_server = crate::utils::spawn(async move {
+            let mut group = Value::Null;
+            let mut list_attempts = 0;
+            let mut finished = false;
+            loop {
+                let (stream, path, body) = read_rpc(&original).await;
+                let status = json!({"id": 7, "group": group, "finished": finished, "success": false, "executeId": "original"});
+                let response = match path.as_str() {
+                    "/operations/stat" => json!({"item": {"IsDir": true}}),
+                    "/job/batch" if body["_async"] == true => {
+                        group = body["_group"].clone();
+                        json!({"jobid": 7})
+                    }
+                    "/job/batch" if body["inputs"].as_array().unwrap().len() == 1 => {
+                        json!({"results": [status]})
+                    }
+                    "/job/batch" => json!({"results": [status, {}, {"transferred": []}]}),
+                    "/job/list" => {
+                        list_attempts += 1;
+                        if list_attempts == 1 {
+                            respond(
+                                stream,
+                                "500 Internal Server Error",
+                                json!({"error": "unavailable"}),
+                            )
+                            .await;
+                            continue;
+                        }
+                        json!({"jobids": [7], "executeId": "original"})
+                    }
+                    "/job/stopgroup" => {
+                        assert_eq!(body["group"], group);
+                        stopped.send(()).unwrap();
+                        finished = true;
+                        json!({})
+                    }
+                    "/job/status" => status,
+                    _ => panic!("Unexpected request: {path}"),
+                };
+                respond(stream, "200 OK", response).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let execution = start_quick_run(
+                app.clone(),
+                record.id.clone(),
+                Some(resync),
+                Some(preview.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(execution.job_id, Some(7));
+            let manager = app.state::<BackendManager>();
+            manager
+                .update(
+                    "NAS",
+                    Backend {
+                        port: replacement_port,
+                        ..owner.clone()
+                    },
+                )
+                .await
+                .unwrap();
+
+            // The old endpoint cannot confirm the first stop. The new one's empty list is irrelevant.
+            let lost = crate::localized_error!("backendErrors.job.lost");
+            assert_eq!(
+                stop_quick_run(
+                    app.clone(),
+                    record.id.clone(),
+                    execution.job_id,
+                    Some("NAS".into()),
+                    Some(execution.execute_id.clone()),
+                    Some(true)
+                )
+                .await
+                .unwrap_err(),
+                lost
+            );
+            assert_eq!(
+                stop_resync_execution(
+                    app.clone(),
+                    "NAS".into(),
+                    owner.connection_revision,
+                    execution.execute_id,
+                    "drive".into(),
+                    execution.starter.unwrap(),
+                    true
+                )
+                .await
+                .unwrap_err(),
+                lost
+            );
+            assert!(stop_requests.try_recv().is_err());
+
+            recover_quick_run_preview(app, record.id, preview)
+                .await
+                .unwrap();
+            assert_eq!(stop_requests.recv().await, Some(()));
+            assert!(
+                traffic.try_recv().is_err(),
+                "the replacement connection received a request"
+            );
+        })
+        .await
+        .unwrap();
+        original_server.abort();
+        other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn stopping_a_quick_run_automation_stops_its_first_job_and_ends_the_chain() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{commands::stop_automation, engine::execute_automation};
+        use crate::services::flow::quick_run::types::QuickRun;
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+        use crate::utils::types::jobs::JobStatus;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend =
+            Backend::new_remote("NAS", "127.0.0.1", listener.local_addr().unwrap().port());
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager = rcman::SettingsManager::builder("stop-chain", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles())
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile("workflows").with_profiles())
+            .build()
+            .unwrap();
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend, Default::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "NAS").await.unwrap();
+        manager
+            .set_runtime_info(
+                "NAS",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let preset = QuickRun {
+            id: "chain".into(),
+            name: "Move".into(),
+            description: None,
+            remote_name: "drive".into(),
+            operation_type: OperationType::Move,
+            config: json!({
+                "app": {"cronEnabled": true, "cronExpression": "0 0 1 1 *"},
+                "rclone": {"srcFs": ["drive:first", "drive:second"], "dstFs": "target:backup"}
+            }),
+        };
+        settings
+            .sub_settings("quick_runs")
+            .unwrap()
+            .set(&preset.id, &preset)
+            .unwrap();
+        let automations = AutomationsCache::new();
+        assert_eq!(
+            automations
+                .load_from_quick_runs(&[preset], "NAS")
+                .await
+                .unwrap()
+                .added
+                .len(),
+            1
+        );
+        let jobs = manager.job_cache_for("NAS");
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(automations.clone());
+        app.manage(RcloneState::new(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+        let (record, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = crate::utils::spawn(async move {
+            loop {
+                let (stream, path, body) = read_rpc(&listener).await;
+                let response = match path.as_str() {
+                    "/operations/stat" => json!({"item": {"IsDir": true}}),
+                    "/sync/move" => {
+                        record.send((path, body)).unwrap();
+                        json!({"jobid": 7})
+                    }
+                    "/job/batch" => json!({"results": [
+                        {"finished": false, "executeId": "fixture"}, {}, {"transferred": []}
+                    ]}),
+                    "/job/stop" => {
+                        record.send((path, body)).unwrap();
+                        json!({})
+                    }
+                    _ => panic!("Unexpected request: {path}"),
+                };
+                respond(stream, "200 OK", response).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(execute_automation("chain", &app, None).await.unwrap());
+            let automation = automations.get_automation("chain").await.unwrap();
+            assert_eq!(automation.current_job_id.as_deref(), Some("7"));
+            assert_ne!(
+                jobs.get_job(7).await.unwrap().execute_id,
+                automation.execution_id
+            );
+            let (path, body) = requests.recv().await.unwrap();
+            assert_eq!(path, "/sync/move");
+            assert_eq!(body["srcFs"], "drive:second");
+
+            stop_automation(app, "chain".into()).await.unwrap();
+            assert_eq!(
+                requests.recv().await.unwrap(),
+                ("/job/stop".into(), json!({"jobid": 7}))
+            );
+            loop {
+                let automation = automations.get_automation("chain").await.unwrap();
+                if automation.execution_id.is_none() {
+                    assert_eq!(automation.stopped_count, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(jobs.get_job(7).await.unwrap().status, JobStatus::Stopped);
+            assert!(
+                requests.try_recv().is_err(),
+                "the second move should never be submitted"
+            );
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -2295,6 +2815,7 @@ mod batch_tests {
             );
             metadata.resync = mode.map(|mode| BisyncResyncOptions {
                 backend_name: runner.backend.name.clone(),
+                backend_revision: runner.backend.connection_revision.clone(),
                 path1: "drive:folder".into(),
                 path2: "/target".into(),
                 dry_run: false,
@@ -2411,9 +2932,16 @@ mod batch_tests {
             runner.app.manage(settings);
 
             let explicit = entry == "quick run resync";
+            let backend_revision = runner
+                .app
+                .state::<BackendManager>()
+                .get_active()
+                .await
+                .connection_revision;
             let result = if entry.starts_with("quick run ") && entry != "quick run node" {
                 let resync = explicit.then(|| BisyncResyncOptions {
                     backend_name: runner.backend.name.clone(),
+                    backend_revision,
                     path1: "drive:folder".into(),
                     path2: "/target".into(),
                     dry_run: false,
@@ -2555,6 +3083,7 @@ mod batch_tests {
             .unwrap();
         let app = AppHandle::default();
         app.manage(settings);
+        let backend_revision = manager.get_active().await.connection_revision;
         app.manage(manager);
         app.manage(AutomationsCache::new());
         app.manage(RcloneState::new(
@@ -2571,6 +3100,7 @@ mod batch_tests {
                 let rclone = &record["bisyncConfigs"][&profile]["rclone"];
                 BisyncResyncOptions {
                     backend_name: "Fixture".into(),
+                    backend_revision: backend_revision.clone(),
                     path1: rclone["path1"].as_str().unwrap().into(),
                     path2: rclone["path2"].as_str().unwrap().into(),
                     dry_run: rclone["dry_run"] == true,
@@ -3427,6 +3957,7 @@ mod tests {
         let mut params = GenericTransferParams {
             resync: Some(BisyncResyncOptions {
                 backend_name: "Local".into(),
+                backend_revision: String::new(),
                 path1: "/local".into(),
                 path2: "drive:".into(),
                 dry_run: false,

@@ -574,7 +574,8 @@ mod tests {
                 "tmp/path".into(),
                 None,
                 None,
-                expected
+                expected,
+                None
             )
             .await
             .is_err()

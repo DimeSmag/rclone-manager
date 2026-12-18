@@ -3446,7 +3446,7 @@
       },
       "previewCancelling": "Parando a prévia…",
       "previewCancelFailed": "Não foi possível confirmar que a prévia parou. Verifique o status da tarefa.",
-      "previewCleanupFailed": "Não foi possível remover a prévia temporária. Verifique a execução rápida antes de configurar novamente."
+      "previewCleanupFailed": "Não foi possível remover a prévia temporária. Tente removê-la novamente no assistente."
     }
   },
   "nautilus": {
@@ -4188,7 +4188,7 @@
       "bisyncAborted": "A sincronização bidirecional parou após um erro. Confira os dois caminhos e, se precisar recriar as listas de arquivos, use “Ressincronizar” para uma única execução.",
       "bisyncWorkdirUnavailable": "O diretório de trabalho padrão do Bisync não está disponível no Android.",
       "bisyncWorkdirCreateFailed": "Não foi possível criar o diretório de trabalho padrão do Bisync no Android.",
-      "bisyncTargetChanged": "O servidor, os caminhos ou a configuração de simulação mudaram. Confira as configurações atuais e confirme novamente."
+      "bisyncTargetChanged": "A conexão com o servidor, os caminhos ou a configuração da simulação mudaram. Revise as configurações atuais e confirme novamente."
     },
     "serve": {
       "remoteEmpty": "O nome remoto não pode estar vazio",

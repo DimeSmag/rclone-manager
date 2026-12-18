@@ -84,6 +84,7 @@ describe('JobManagementService', () => {
     };
     const resync = {
       backendName: 'Local',
+      backendRevision: 'revision',
       path1: '/folder',
       path2: 'drive:folder',
       dryRun: true,

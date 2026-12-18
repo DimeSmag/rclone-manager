@@ -114,7 +114,13 @@ describe('QuickRunWorkspaceComponent', () => {
   });
 
   it('only forwards resync for the confirmed and still selected Quick Run', () => {
-    const resync = { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: false };
+    const resync = {
+      backendName: 'Local',
+      backendRevision: 'revision',
+      path1: '/a',
+      path2: 'drive:a',
+      dryRun: false,
+    };
     const event = {
       type: 'bisync',
       remoteName: 'drive',

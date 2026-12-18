@@ -181,7 +181,8 @@ export class QuickRunService extends TauriBaseService {
     input: QuickRunInput,
     backendName?: string,
     reportAutomationError = false,
-    preview?: QuickRunPreview
+    preview?: QuickRunPreview,
+    backendRevision?: string
   ): Promise<QuickRunSaveResult | null> {
     this._isSaving.set(true);
     try {
@@ -194,6 +195,7 @@ export class QuickRunService extends TauriBaseService {
             ...(backendName !== undefined ? { backendName } : {}),
             ...(reportAutomationError ? { reportAutomationError } : {}),
             ...(preview ? { preview } : {}),
+            ...(backendRevision !== undefined ? { backendRevision } : {}),
           });
 
       if (!saved) return null;
@@ -211,12 +213,18 @@ export class QuickRunService extends TauriBaseService {
   }
 
   /** Delete a quick run by id. */
-  async remove(id: string, backendName?: string, preview?: QuickRunPreview): Promise<boolean> {
+  async remove(
+    id: string,
+    backendName?: string,
+    preview?: QuickRunPreview,
+    backendRevision?: string
+  ): Promise<boolean> {
     try {
       const automationError = await this.invokeWithNotification<string | null>('delete_quick_run', {
         quickRunId: id,
         ...(backendName !== undefined ? { backendName } : {}),
         ...(preview ? { preview } : {}),
+        ...(backendRevision !== undefined ? { backendRevision } : {}),
       });
       if (automationError) this.notificationService.showError(automationError);
       this._quickRuns.update(list => list.filter(qr => qr.id !== id));

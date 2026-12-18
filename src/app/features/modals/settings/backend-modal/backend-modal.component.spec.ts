@@ -13,6 +13,7 @@ import { axeViolations } from 'src/testing/axe';
 const backend = (overrides: Partial<BackendInfo>): BackendInfo => ({
   name: 'NAS',
   isLocal: false,
+  connectionRevision: 'revision',
   isInProcess: false,
   isAuthGenerated: false,
   host: '10.0.0.5',
@@ -169,6 +170,7 @@ describe('BackendModalComponent', () => {
     const inProcess = backend({
       name: 'Local',
       isLocal: true,
+      connectionRevision: 'revision',
       isInProcess: true,
       isActive: true,
       host: '127.0.0.1',

@@ -73,6 +73,7 @@ export class BackendService extends TauriBaseService {
   private readonly active = computed(() =>
     this.backends().find(b => b.name === this.activeBackend())
   );
+  readonly activeConnectionRevision = computed(() => this.active()?.connectionRevision);
   readonly activeConfigPath = computed(() => this.active()?.runtimeConfigPath ?? null);
   readonly isLocalBackend = computed(() => this.active()?.isLocal ?? true);
   readonly isWindows = computed(

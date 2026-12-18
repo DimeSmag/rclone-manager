@@ -29,11 +29,12 @@ pub async fn save_remote_settings(
     settings: Value,
     backend_name: Option<String>,
     report_automation_error: Option<bool>,
+    backend_revision: Option<String>,
 ) -> Result<Option<String>, String> {
     let backend_manager = app.state::<crate::rclone::backend::BackendManager>();
     let _selection = backend_manager.switch_lock.lock().await;
     let backend = backend_manager
-        .get_active_checked(backend_name.as_deref())
+        .get_active_for_revision(backend_name.as_deref(), backend_revision.as_deref())
         .await?;
     let stored_name = remote_name.clone();
     let existing = with_sub_settings(
@@ -528,7 +529,7 @@ mod tests {
 
             read["bisyncConfigs"]["Daily"]["rclone"]["--resync"] = json!(false);
             read["bisyncConfigs"]["Daily"]["app"]["cronEnabled"] = json!(false);
-            save_remote_settings(app.clone(), "drive".into(), read, None, Some(true))
+            save_remote_settings(app.clone(), "drive".into(), read, None, Some(true), None)
                 .await
                 .unwrap();
             let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -568,6 +569,7 @@ mod tests {
             json!({"bisyncConfigs": {"Daily": profile}}),
             Some("Local".into()),
             Some(true),
+            None,
         )
         .await
         .unwrap()
@@ -594,6 +596,7 @@ mod tests {
             "drive".into(),
             json!({"copyConfigs": {"Daily": {"app": {}, "rclone": {"srcFs": "/a", "dstFs": "drive:a"}}}}),
             Some("Local".into()),
+            None,
             None,
         )
         .await
@@ -628,7 +631,7 @@ mod tests {
             let mut update = original.clone();
             update["syncConfigs"]["Default"]["app"] = invalid;
             assert!(
-                save_remote_settings(app.clone(), "drive".into(), update, None, None)
+                save_remote_settings(app.clone(), "drive".into(), update, None, None, None)
                     .await
                     .is_err()
             );

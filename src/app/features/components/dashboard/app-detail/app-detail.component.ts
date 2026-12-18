@@ -1055,8 +1055,11 @@ export class AppDetailComponent {
       return null;
     }
 
+    const backendRevision = this.backendService.activeConnectionRevision();
+    if (!backendRevision) return null;
     const options: BisyncResyncOptions = {
       backendName: this.backendService.activeBackend(),
+      backendRevision,
       path1,
       path2,
       dryRun: bisyncDryRunOf(rclone),

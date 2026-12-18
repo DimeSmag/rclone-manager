@@ -254,7 +254,13 @@ describe('RemoteFacadeService', () => {
     };
     await service.startJob('drive', 'bisync', 'Daily', 'dashboard', true);
     expect(start).toHaveBeenLastCalledWith('Bisync', params);
-    const resync = { backendName: 'Local', path1: '/a', path2: 'drive:a', dryRun: false };
+    const resync = {
+      backendName: 'Local',
+      backendRevision: 'revision',
+      path1: '/a',
+      path2: 'drive:a',
+      dryRun: false,
+    };
     const error = new Error('Target changed');
     start.mockRejectedValueOnce(error);
     await expect(

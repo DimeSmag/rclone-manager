@@ -196,13 +196,15 @@ export class AppSettingsService extends TauriBaseService {
     remoteName: string,
     settings: Record<string, unknown>,
     backendName?: string,
-    reportAutomationError = false
+    reportAutomationError = false,
+    backendRevision?: string
   ): Promise<string | null> {
     const automationError = await this.invokeCommand<string | null>('save_remote_settings', {
       remoteName,
       settings,
       backendName: backendName ?? null,
       ...(reportAutomationError ? { reportAutomationError } : {}),
+      ...(backendRevision !== undefined ? { backendRevision } : {}),
     });
     if (automationError) this.notificationService.showError(automationError);
     return automationError;

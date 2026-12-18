@@ -3446,7 +3446,7 @@
       },
       "previewCancelling": "Deteniendo la vista previa…",
       "previewCancelFailed": "No se ha podido confirmar que la vista previa se haya detenido. Consulta el estado de su tarea.",
-      "previewCleanupFailed": "No se ha podido eliminar la vista previa temporal. Comprueba la ejecución rápida antes de volver a configurar la sincronización."
+      "previewCleanupFailed": "No se ha podido eliminar la vista previa temporal. Vuelve a intentar eliminarla en el asistente."
     }
   },
   "nautilus": {
@@ -4188,7 +4188,7 @@
       "bisyncAborted": "La sincronización bidireccional se detuvo por un error. Revisa ambas rutas y, si necesitas reconstruir las listas de archivos, elige «Resincronizar» para hacerlo una vez.",
       "bisyncWorkdirUnavailable": "El directorio de trabajo predeterminado de la sincronización bidireccional no está disponible en Android.",
       "bisyncWorkdirCreateFailed": "No se pudo crear el directorio de trabajo predeterminado de la sincronización bidireccional en Android.",
-      "bisyncTargetChanged": "Ha cambiado el servidor, alguna ruta o el ajuste de simulacro. Revisa la configuración actual y vuelve a confirmar."
+      "bisyncTargetChanged": "Ha cambiado la conexión con el servidor, alguna ruta o el ajuste de simulacro. Revisa los ajustes actuales y vuelve a confirmar."
     },
     "serve": {
       "remoteEmpty": "El nombre del remoto no puede estar vacío",

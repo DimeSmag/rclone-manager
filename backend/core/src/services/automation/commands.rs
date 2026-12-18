@@ -96,7 +96,7 @@ pub async fn stop_automation(app: AppHandle, automation_id: String) -> Result<()
                 automation.id,
                 job_id,
                 Some(automation.backend_name),
-                automation.execution_id,
+                None,
                 None,
             )
             .await

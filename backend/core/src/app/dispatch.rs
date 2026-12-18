@@ -118,8 +118,9 @@ mod tests {
         let app = AppHandle::default();
         for invalid in [
             json!({"mode": "path1"}),
-            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode":"none"}),
-            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode": null}),
+            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false}),
+            json!({"backendName":"Local", "backendRevision":"revision", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode":"none"}),
+            json!({"backendName":"Local", "backendRevision":"revision", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode": null}),
         ] {
             let with_profile = json!({
                 "transferType": "bisync",
@@ -165,10 +166,10 @@ mod tests {
             None,
             Some(json!(null)),
             Some(json!({
-                "backendName": "Local", "path1": "/a", "path2": "drive:a", "dryRun": false
+                "backendName": "Local", "backendRevision": "revision", "path1": "/a", "path2": "drive:a", "dryRun": false
             })),
             Some(json!({
-                "backendName": "Local", "path1": "/a", "path2": "drive:a", "dryRun": true,
+                "backendName": "Local", "backendRevision": "revision", "path1": "/a", "path2": "drive:a", "dryRun": true,
                 "mode": "newer"
             })),
         ] {
