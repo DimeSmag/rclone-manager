@@ -364,7 +364,7 @@ pub(crate) async fn quick_run_node(
         Some(ctx.workflow_run(node)),
         None,
         None,
-        false,
+        None,
     )
     .await?;
 

@@ -515,9 +515,7 @@ pub async fn submit_job_with_options(
             if error.unconfirmed
                 && !metadata.preview
                 && let Some(Starter::QuickRun {
-                    id,
-                    workflow: None,
-                    ..
+                    id, workflow: None, ..
                 }) = &metadata.starter
                 && let Some(execute_id) = metadata.execute_id.as_deref()
                 && let Some(manager) = app.try_state::<BackendManager>()
@@ -933,10 +931,10 @@ async fn monitor_job(
     loop {
         if !metadata.no_cache {
             let status = job_cache
-                .get_execution_status(jobid, metadata.execute_id.as_deref())
+                .get_execution_state(jobid, metadata.execute_id.as_deref())
                 .await;
 
-            if status.is_none_or(|status| status == JobStatus::Stopped) {
+            if status.is_none_or(|(status, _)| status == JobStatus::Stopped) {
                 info!("Monitoring for job {jobid} stopped: execution removed or marked Stopped.");
                 return end_unfinished(&context, jobid, &metadata, &app, None).await;
             }
@@ -1433,9 +1431,7 @@ pub async fn stop_resync_execution(
         .ok_or_else(lost)?;
     let quick_run_id = match &starter {
         Starter::QuickRun {
-            id,
-            workflow: None,
-            ..
+            id, workflow: None, ..
         } => Some(id.as_str()),
         _ => None,
     };
@@ -1463,28 +1459,58 @@ pub async fn stop_resync_execution(
             job.starter.as_ref(),
         )
     });
-    let cached_completed = cached_match.is_some_and(|job| job.status == JobStatus::Completed);
     let has_unconfirmed = match (quick_run_id, launches.as_ref()) {
         (Some(id), Some(launches)) => launches.is_unconfirmed(id, &execute_id),
         _ => false,
     };
     let known = (start_confirmed && !has_unconfirmed) || cached_match.is_some();
     let transport = RoutingTransport::for_backend(app, backend);
-    let found = stop_matching_rclone_jobs(transport.as_ref(), |job| {
-        matches(
-            &job.job_type,
-            &job.remote_name,
-            job.execute_id.as_deref(),
-            job.starter.as_ref(),
-        )
-    })
-    .await?;
-    if (found || cached_completed)
-        && let (Some(id), Some(launches)) = (quick_run_id, launches.as_ref())
-    {
+    let found = if let Some(job) = cached_match {
+        if job.status != JobStatus::Completed {
+            stop_cached_rclone_job(transport.as_ref(), &jobs, job, true).await?;
+        }
+        true
+    } else {
+        stop_matching_rclone_jobs(transport.as_ref(), |job| {
+            matches(
+                &job.job_type,
+                &job.remote_name,
+                job.execute_id.as_deref(),
+                job.starter.as_ref(),
+            )
+        })
+        .await?
+    };
+    if found && let (Some(id), Some(launches)) = (quick_run_id, launches.as_ref()) {
         launches.record_confirmed_stop(id, &execute_id);
     }
     if known || found { Ok(()) } else { Err(lost()) }
+}
+
+pub(crate) async fn stop_cached_rclone_job(
+    transport: &dyn RcloneTransport,
+    cache: &JobCache,
+    job: &JobInfo,
+    wait: bool,
+) -> Result<(), String> {
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+    let execution = job.execute_id.as_deref().ok_or_else(lost)?;
+    if JobMetadata::from_group(&job.group)
+        .and_then(|meta| meta.execute_id)
+        .as_deref()
+        != Some(execution)
+    {
+        return Err(lost());
+    }
+    stop_rclone_job_group(transport, &job.group)
+        .await
+        .map_err(|_| lost())?;
+    if wait {
+        wait_for_job_to_finish(transport, job.jobid, &job.group, Duration::from_secs(30)).await?;
+    }
+    // The cache may have evicted or replaced the entry while rclone was stopping the group.
+    let _ = cache.stop_job(job.jobid, Some(execution)).await;
+    Ok(())
 }
 
 pub(crate) struct StopExecutionsOutcome {
@@ -1522,90 +1548,113 @@ async fn stop_matching_rclone_jobs_inner(
         .await
         .map_err(|_| lost())?;
     let engine_id = list["executeId"].as_str().ok_or_else(lost)?;
-    let ids: Vec<u64> = serde_json::from_value(list["jobids"].clone()).map_err(|_| lost())?;
+    let running: Vec<u64> =
+        serde_json::from_value(list["runningIds"].clone()).map_err(|_| lost())?;
+    let mut finished: Vec<u64> =
+        serde_json::from_value(list["finishedIds"].clone()).map_err(|_| lost())?;
+    finished.sort_unstable();
     let mut matched = false;
     let mut resolved = std::collections::HashSet::new();
     let mut first_error = None;
-    if !ids.is_empty() {
-        let inputs: Vec<_> = ids
-            .iter()
-            .map(|id| json!({"_path": job::STATUS, "jobid": id}))
-            .collect();
-        let response = transport
-            .rpc_with_timeout(
-                job::BATCH,
-                Some(&json!({"inputs": inputs})),
-                JOB_CONTROL_TIMEOUT,
-            )
-            .await
-            .map_err(|_| lost())?;
-        let results = response["results"]
-            .as_array()
-            .filter(|results| results.len() == ids.len())
+    let mut finished_executions = std::collections::HashSet::new();
+    let mut running_groups =
+        std::collections::BTreeMap::<String, (Option<String>, Vec<u64>)>::new();
+    let mut register = |jobid: u64, status: &Value| -> Result<(), String> {
+        if status["error"] == "job not found" {
+            return Ok(());
+        }
+        let group = status["group"]
+            .as_str()
+            .filter(|_| {
+                status["finished"].is_boolean()
+                    && status["id"] == jobid
+                    && status["executeId"] == engine_id
+            })
             .ok_or_else(lost)?;
-        let mut finished_executions = std::collections::HashSet::new();
-        let mut running_groups =
-            std::collections::BTreeMap::<&str, (Option<String>, Vec<u64>)>::new();
-        for (jobid, status) in ids.into_iter().zip(results) {
-            if status["error"] == "job not found" {
-                continue;
+        if let Some(job) = JobMetadata::from_group(group).filter(|job| matches(job)) {
+            matched = true;
+            if status["finished"] == false {
+                running_groups
+                    .entry(group.to_owned())
+                    .or_insert_with(|| (job.execute_id, Vec::new()))
+                    .1
+                    .push(jobid);
+            } else if let Some(exec) = job.execute_id {
+                finished_executions.insert(exec);
             }
-            let group = status["group"]
-                .as_str()
-                .filter(|_| {
-                    status["finished"].is_boolean()
-                        && status["id"] == jobid
-                        && status["executeId"] == engine_id
-                })
+        }
+        Ok(())
+    };
+    tokio::time::timeout(JOB_CONTROL_TIMEOUT, async {
+        for ids in running.chunks(16) {
+            let inputs: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"_path": job::STATUS, "jobid": id}))
+                .collect();
+            let response = transport
+                .rpc(job::BATCH, Some(&json!({"inputs": inputs})))
+                .await
+                .map_err(|_| lost())?;
+            let results = response["results"]
+                .as_array()
+                .filter(|results| results.len() == ids.len())
                 .ok_or_else(lost)?;
-            if let Some(job) = JobMetadata::from_group(group).filter(|job| matches(job)) {
-                matched = true;
-                if status["finished"] == false {
-                    let entry = running_groups
-                        .entry(group)
-                        .or_insert_with(|| (job.execute_id.clone(), Vec::new()));
-                    entry.1.push(jobid);
-                } else if let Some(exec) = job.execute_id {
-                    finished_executions.insert(exec);
-                }
+            for (&jobid, status) in ids.iter().zip(results) {
+                register(jobid, status)?;
             }
         }
-        let mut pending_by_exec = std::collections::HashMap::<String, usize>::new();
-        for (exec, _) in running_groups.values() {
-            if let Some(exec) = exec {
-                *pending_by_exec.entry(exec.clone()).or_insert(0) += 1;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| lost())??;
+    // Completed RC jobs can hold large outputs, including earlier job/batch results.
+    // A slow history probe must not prevent stopping a running execution we already found.
+    let _ = tokio::time::timeout(JOB_CONTROL_TIMEOUT, async {
+        for jobid in finished.into_iter().rev().take(8) {
+            match rclone_job_status(transport, jobid).await {
+                Ok(Some(status)) => register(jobid, &status)?,
+                Ok(None) => {}
+                Err(error) => return Err(error),
             }
         }
-        for exec in finished_executions {
-            if !pending_by_exec.contains_key(&exec) {
-                resolved.insert(exec);
-            }
+        Ok::<(), String>(())
+    })
+    .await;
+    let mut pending_by_exec = std::collections::HashMap::<String, usize>::new();
+    for (exec, _) in running_groups.values() {
+        if let Some(exec) = exec {
+            *pending_by_exec.entry(exec.clone()).or_insert(0) += 1;
         }
-        for (group, (exec, jobs)) in running_groups {
-            let mut group_stopped = stop_rclone_job_group(transport, group).await.is_ok();
-            if group_stopped {
-                for jobid in jobs {
-                    if wait_for_job_to_finish(transport, jobid, group, Duration::from_secs(30))
-                        .await
-                        .is_err()
-                    {
-                        group_stopped = false;
-                        break;
-                    }
-                }
-            }
-            if group_stopped {
-                if let Some(exec) = exec
-                    && let Some(remaining) = pending_by_exec.get_mut(&exec)
+    }
+    for exec in finished_executions {
+        if !pending_by_exec.contains_key(&exec) {
+            resolved.insert(exec);
+        }
+    }
+    for (group, (exec, jobs)) in running_groups {
+        let mut group_stopped = stop_rclone_job_group(transport, &group).await.is_ok();
+        if group_stopped {
+            for jobid in jobs {
+                if wait_for_job_to_finish(transport, jobid, &group, Duration::from_secs(30))
+                    .await
+                    .is_err()
                 {
-                    *remaining -= 1;
-                    if *remaining == 0 {
-                        resolved.insert(exec);
-                    }
+                    group_stopped = false;
+                    break;
                 }
-            } else if first_error.is_none() {
-                first_error = Some(lost());
             }
+        }
+        if group_stopped {
+            if let Some(exec) = exec
+                && let Some(remaining) = pending_by_exec.get_mut(&exec)
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    resolved.insert(exec);
+                }
+            }
+        } else if first_error.is_none() {
+            first_error = Some(lost());
         }
     }
     Ok((
@@ -1617,6 +1666,28 @@ async fn stop_matching_rclone_jobs_inner(
     ))
 }
 
+pub(crate) async fn rclone_job_status(
+    transport: &dyn RcloneTransport,
+    jobid: u64,
+) -> Result<Option<Value>, String> {
+    match transport
+        .rpc_with_timeout(
+            job::STATUS,
+            Some(&json!({"jobid": jobid})),
+            JOB_CONTROL_TIMEOUT,
+        )
+        .await
+    {
+        Ok(status) => Ok(Some(status)),
+        Err(BackendError::Rpc {
+            status: 500,
+            message,
+            ..
+        }) if message.contains("job not found") => Ok(None),
+        Err(_) => Err(crate::localized_error!("backendErrors.job.lost")),
+    }
+}
+
 pub(crate) async fn wait_for_job_to_finish(
     transport: &dyn RcloneTransport,
     jobid: u64,
@@ -1624,27 +1695,21 @@ pub(crate) async fn wait_for_job_to_finish(
     deadline: Duration,
 ) -> Result<(), String> {
     tokio::time::timeout(deadline, async {
-        let args = json!({"jobid": jobid});
         loop {
-            match transport.rpc(job::STATUS, Some(&args)).await {
-                Ok(status)
+            match rclone_job_status(transport, jobid).await? {
+                None => return Ok(()),
+                Some(status)
                     if status["group"]
                         .as_str()
                         .is_some_and(|current| current != group) =>
                 {
                     return Ok(());
                 }
-                Ok(status) if status["group"] == group && status["finished"] == true => {
+                Some(status) if status["group"] == group && status["finished"] == true => {
                     return Ok(());
                 }
-                Ok(status) if status["group"] == group && status["finished"] == false => {}
-                Ok(_) => return Err(BackendError::Other("Invalid job status response".into())),
-                Err(BackendError::Rpc {
-                    status: 500,
-                    message,
-                    ..
-                }) if message.contains("job not found") => return Ok(()),
-                Err(error) => return Err(error),
+                Some(status) if status["group"] == group && status["finished"] == false => {}
+                Some(_) => return Err(crate::localized_error!("backendErrors.job.lost")),
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -2390,6 +2455,8 @@ mod tests {
                             source: Some(Origin::Automation),
                             no_cache: None,
                             scoped_targets: None,
+                            wizard_execute_id: None,
+                            profile_snapshot_id: None,
                             execute_id: execution.clone(),
                         },
                     )

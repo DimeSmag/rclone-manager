@@ -447,6 +447,9 @@ pub async fn start_serve_profile(
     app: AppHandle,
     params: ProfileParams,
 ) -> Result<ServeStartResponse, String> {
+    if params.wizard_execute_id.is_some() || params.profile_snapshot_id.is_some() {
+        return Err(super::sync::invalid_option("executeId"));
+    }
     if params.resync.is_some() {
         return Err(super::sync::invalid_option("resync"));
     }

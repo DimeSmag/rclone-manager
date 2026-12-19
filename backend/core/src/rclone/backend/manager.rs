@@ -23,7 +23,7 @@ use super::{
 
 /// A backend's live caches. They stay while another backend is selected, so jobs and
 /// mounts keep their monitors.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct BackendState {
     jobs: Arc<JobCache>,
     remotes: Arc<RemoteCache>,

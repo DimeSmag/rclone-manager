@@ -19,6 +19,18 @@ use crate::utils::types::remotes::OperationType;
 pub struct WizardProfileCreate {
     name: String,
     save_id: String,
+    profile_snapshot_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum RemoteSettingsSaveResult {
+    Settings(Option<String>),
+    WizardProfile {
+        profile_name: String,
+        automation_error: Option<String>,
+        recovered: bool,
+    },
 }
 
 /// Replace supplied settings sections while preserving omitted sections.
@@ -29,7 +41,7 @@ fn merge_settings(existing: &Value, desired: &Value) -> Result<Value, String> {
     Ok(Value::Object(merged))
 }
 
-/// The wizard can request the automation error separately after a successful write.
+/// Saves remote settings. A wizard save reports the profile's current name for its save ID.
 pub async fn save_remote_settings(
     app: AppHandle,
     remote_name: String,
@@ -38,7 +50,7 @@ pub async fn save_remote_settings(
     report_automation_error: Option<bool>,
     backend_revision: Option<String>,
     wizard_profile: Option<WizardProfileCreate>,
-) -> Result<Option<String>, String> {
+) -> Result<RemoteSettingsSaveResult, String> {
     let finish_after_disconnect = wizard_profile.is_some();
     let save = persist_remote_settings(
         app,
@@ -66,7 +78,7 @@ async fn persist_remote_settings(
     report_automation_error: Option<bool>,
     backend_revision: Option<String>,
     wizard_profile: Option<WizardProfileCreate>,
-) -> Result<Option<String>, String> {
+) -> Result<RemoteSettingsSaveResult, String> {
     let backend_manager = app.state::<crate::rclone::backend::BackendManager>();
     let _selection = backend_manager.switch_lock.lock().await;
     let backend = backend_manager
@@ -84,7 +96,13 @@ async fn persist_remote_settings(
         },
     )
     .await?;
-    let mut settings = if let Some(profile) = wizard_profile {
+    let preview = wizard_profile.as_ref().and_then(|profile| {
+        profile
+            .profile_snapshot_id
+            .clone()
+            .map(|id| (profile.name.clone(), id))
+    });
+    let mut settings = if let Some(profile) = &wizard_profile {
         let invalid = || crate::rclone::commands::sync::invalid_option("wizardProfile");
         let mut merged = migrate_to_multi_profile(existing.clone());
         let profiles = merged
@@ -94,14 +112,22 @@ async fn persist_remote_settings(
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .ok_or_else(invalid)?;
-        if let Some(saved) = profiles.get(&profile.name) {
-            return if saved["app"]["wizardSaveId"].as_str() == Some(profile.save_id.as_str()) {
-                Ok(None)
-            } else {
-                Err(crate::localized_error!(
-                    "backendErrors.automation.configChanged"
-                ))
-            };
+        let conflict = || crate::localized_error!("backendErrors.automation.configChanged");
+        let mut matching = profiles.iter().filter(|(_, config)| {
+            config["app"]["wizardSaveId"].as_str() == Some(profile.save_id.as_str())
+        });
+        if let Some((name, _)) = matching.next() {
+            if matching.next().is_some() {
+                return Err(conflict());
+            }
+            return Ok(RemoteSettingsSaveResult::WizardProfile {
+                profile_name: name.clone(),
+                automation_error: None,
+                recovered: true,
+            });
+        }
+        if profiles.contains_key(&profile.name) {
+            return Err(conflict());
         }
         let mut config = settings["bisyncConfigs"]
             .get(&profile.name)
@@ -111,8 +137,11 @@ async fn persist_remote_settings(
             .get_mut("app")
             .and_then(Value::as_object_mut)
             .ok_or_else(invalid)?;
-        app_config.insert("wizardSaveId".to_string(), Value::String(profile.save_id));
-        profiles.insert(profile.name, config);
+        app_config.insert(
+            "wizardSaveId".to_string(),
+            Value::String(profile.save_id.clone()),
+        );
+        profiles.insert(profile.name.clone(), config);
         merged
     } else {
         merge_settings(&existing, &settings)?
@@ -123,6 +152,31 @@ async fn persist_remote_settings(
         .map_err(
             |error| crate::localized_error!("backendErrors.settings.saveFailed", "error" => error),
         )?;
+    if let Some((name, id)) = preview {
+        // This branch runs only after reading the old settings and finding no saved profile.
+        let changed = || crate::localized_error!("backendErrors.operations.bisyncTargetChanged", "wizardProfileMissing" => true);
+        let config = parsed
+            .get_configs(OperationType::Bisync)
+            .and_then(|profiles| profiles.get(&name))
+            .ok_or_else(changed)?;
+        let params = crate::rclone::commands::common::parse_remote_profile_config(
+            config,
+            &parsed,
+            &remote_name,
+            OperationType::Bisync,
+        )
+        .map_err(|_| changed())?;
+        crate::services::flow::quick_run::commands::validate_profile_preview(
+            &app,
+            &backend,
+            &remote_name,
+            &id,
+            &params,
+            false,
+        )
+        .await
+        .map_err(|_| changed())?;
+    }
     let resolved_settings = serde_json::to_value(&parsed).map_err(
         |error| crate::localized_error!("backendErrors.settings.saveFailed", "error" => error),
     )?;
@@ -196,11 +250,20 @@ async fn persist_remote_settings(
         crate::services::automation::engine::apply_and_sync_automations(&app).await
     }
     .await;
-    if report_automation_error == Some(true) {
-        Ok(automations.err())
+    let automation_error = if report_automation_error == Some(true) {
+        automations.err()
     } else {
-        automations.map(|()| None)
-    }
+        automations?;
+        None
+    };
+    Ok(match wizard_profile {
+        Some(profile) => RemoteSettingsSaveResult::WizardProfile {
+            profile_name: profile.name,
+            automation_error,
+            recovered: false,
+        },
+        None => RemoteSettingsSaveResult::Settings(automation_error),
+    })
 }
 
 pub async fn delete_remote_settings(app: AppHandle, remote_name: String) -> Result<(), String> {
@@ -639,7 +702,7 @@ mod tests {
             "app": {"cronEnabled": true, "cronExpression": "0 * * * *"},
             "rclone": {"path1": "/a", "path2": "drive:a"}
         });
-        let error = save_remote_settings(
+        let result = save_remote_settings(
             app.clone(),
             "drive".into(),
             json!({"bisyncConfigs": {"Daily": profile}}),
@@ -647,13 +710,22 @@ mod tests {
             Some(true),
             None,
             Some(WizardProfileCreate {
+                profile_snapshot_id: None,
                 name: "Daily".into(),
                 save_id: "wizard-save-attempt".into(),
             }),
         )
         .await
-        .unwrap()
-        .expect("the scheduler is not initialized");
+        .unwrap();
+        let RemoteSettingsSaveResult::WizardProfile {
+            profile_name,
+            automation_error: Some(error),
+            recovered: false,
+        } = result
+        else {
+            panic!("Expected the saved profile and a scheduler error: {result:?}");
+        };
+        assert_eq!(profile_name, "Daily");
         assert!(
             error.contains("backendErrors.automation.schedulerNotInitialized"),
             "{error}"
@@ -684,12 +756,20 @@ mod tests {
                 Some(true),
                 None,
                 Some(WizardProfileCreate {
+                    profile_snapshot_id: None,
                     name: "Daily".into(),
                     save_id: save_id.into(),
                 }),
             )
         };
-        assert_eq!(retry("wizard-save-attempt").await.unwrap(), None);
+        assert_eq!(
+            retry("wizard-save-attempt").await.unwrap(),
+            RemoteSettingsSaveResult::WizardProfile {
+                profile_name: "Daily".into(),
+                automation_error: None,
+                recovered: true,
+            }
+        );
         assert_eq!(
             retry("wizard-save-other").await.unwrap_err(),
             crate::localized_error!("backendErrors.automation.configChanged")
@@ -715,6 +795,48 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(rejected, error);
+
+        let remotes = manager.sub_settings(SUB_REMOTES).unwrap();
+        let mut edited = stored["bisyncConfigs"]["Daily"].clone();
+        edited["rclone"]["path1"] = json!("/edited");
+        edited["app"]["cronExpression"] = json!("30 * * * *");
+        for (name, old_name_reused) in [("Daily", false), ("Renamed", false), ("Renamed", true)] {
+            let mut profiles = json!({(name): edited});
+            if old_name_reused {
+                profiles["Daily"] =
+                    json!({"app": {}, "rclone": {"path1": "/unrelated", "path2": "drive:b"}});
+            }
+            save_remote_settings(
+                app.clone(),
+                "drive".into(),
+                json!({"bisyncConfigs": profiles}),
+                Some("Local".into()),
+                Some(true),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let before_retry = remotes.get_value("drive").unwrap();
+            assert_eq!(before_retry["bisyncConfigs"][name], edited);
+            let recovered = retry("wizard-save-attempt").await.unwrap();
+            assert_eq!(
+                serde_json::to_value(recovered).unwrap(),
+                json!({
+                    "profileName": name, "automationError": null, "recovered": true
+                })
+            );
+            assert_eq!(remotes.get_value("drive").unwrap(), before_retry);
+        }
+
+        let mut ambiguous = remotes.get_value("drive").unwrap();
+        ambiguous["bisyncConfigs"]["Duplicate"] = edited;
+        remotes.set("drive", &ambiguous).unwrap();
+        assert_eq!(
+            retry("wizard-save-attempt").await.unwrap_err(),
+            crate::localized_error!("backendErrors.automation.configChanged")
+        );
+        assert_eq!(remotes.get_value("drive").unwrap(), ambiguous);
     }
 
     #[tokio::test]

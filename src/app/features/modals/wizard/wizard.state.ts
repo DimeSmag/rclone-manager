@@ -4,7 +4,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { Subject, debounceTime, distinctUntilChanged, firstValueFrom, merge } from 'rxjs';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { TranslateService } from '@ngx-translate/core';
-import { getOperationDef, tabOfOperation } from '@app/types';
+import { getOperationDef, isBisyncTargetChanged, tabOfOperation } from '@app/types';
 import type {
   BisyncResyncMode,
   BisyncResyncOptions,
@@ -106,7 +106,11 @@ type PreviewState =
   | { readonly state: 'idle' }
   | { readonly state: 'running'; readonly executeId?: string }
   | { readonly state: 'cancelling' }
-  | { readonly state: 'done'; readonly result: PreviewResult }
+  | {
+      readonly state: 'done';
+      readonly result: PreviewResult;
+      readonly destination: WizardDestination;
+    }
   | { readonly state: 'failed'; readonly error?: WizardPreviewError };
 
 /** The order the review lists effects in: what can lose files, then what is new, then what is safe. */
@@ -134,7 +138,7 @@ export class WizardState {
   private readonly whereBackendRevision = signal(this.backend.activeConnectionRevision());
   private readonly reselectBisyncTarget = signal(false);
   private readonly checkingPaths = signal(false);
-  readonly previewLocalStatus = signal<'ready' | 'checking' | 'missing'>('ready');
+  readonly previewLocalStatus = signal<'ready' | 'checking' | 'missing' | 'unavailable'>('ready');
   private previewLocalCheckToken = 0;
   private validateNewBisyncTarget = false;
   private readonly remoteFacade = inject(RemoteFacadeService);
@@ -270,6 +274,7 @@ export class WizardState {
   readonly startOnLogin = signal(true);
   /** Where the result is kept: the settings choose, the review step can change it for this run. */
   readonly destination = signal<WizardDestination>('quick_run');
+  readonly destinationPending = signal(false);
 
   // ── The wizard's own settings ──────────────────────────────────────────────
   readonly settingsOpen = signal(false);
@@ -551,6 +556,7 @@ export class WizardState {
     input: QuickRunInput;
     destination: WizardDestination;
     resync: BisyncResyncOptions;
+    profileSnapshotId?: string;
     startOnLogin: boolean;
     attempt: WizardSaveAttempt;
   } | null>(null);
@@ -599,7 +605,7 @@ export class WizardState {
   });
   readonly previewResult = computed(() => {
     const p = this.preview();
-    return p.state === 'done' ? p.result : null;
+    return p.state === 'done' && p.destination === this.destination() ? p.result : null;
   });
   /** Files a sync would delete: the one outcome the user must see before going on. */
   readonly previewDeleted = computed(() => {
@@ -743,13 +749,18 @@ export class WizardState {
   }
 
   init(): void {
+    this.destinationPending.set(true);
     void this.load();
-    void this.service.settings().then(settings => {
-      this.afterRemote.set(settings.afterRemote);
-      this.destinationSetting.set(settings.setting);
-      this.destination.set(settings.destination);
-      this.showMascot.set(settings.showMascot);
-    });
+    void this.service
+      .settings()
+      .then(settings => {
+        this.afterRemote.set(settings.afterRemote);
+        this.destinationSetting.set(settings.setting);
+        this.updateDestination(settings.destination);
+        this.showMascot.set(settings.showMascot);
+      })
+      .catch(error => this.notifications.showError(error))
+      .finally(() => this.destinationPending.set(false));
   }
 
   async load(): Promise<void> {
@@ -887,14 +898,24 @@ export class WizardState {
 
   /** Remembers the choice, and uses it for what the wizard sets up from now on. */
   async setDestinationSetting(setting: WizardDestinationSetting): Promise<void> {
-    if (this.saveUnconfirmed()) return;
-    this.destinationSetting.set(setting);
+    if (this.saveUnconfirmed() || this.destinationPending()) return;
+    this.destinationPending.set(true);
     try {
       await this.service.saveDestination(setting);
-      this.destination.set(await this.service.resolveDestination(setting));
+      const destination = await this.service.resolveDestination(setting);
+      this.destinationSetting.set(setting);
+      this.updateDestination(destination);
     } catch (error) {
       this.notifications.showError(error);
+    } finally {
+      this.destinationPending.set(false);
     }
+  }
+
+  private updateDestination(destination: WizardDestination): void {
+    if (this.destination() === destination) return;
+    this.destination.set(destination);
+    void this.cancelPreview();
   }
 
   back(): void {
@@ -1056,6 +1077,7 @@ export class WizardState {
     this.localFolderSize.set(undefined);
     this.previewLocalCheckToken++;
     this.previewLocalStatus.set('ready');
+    if (this.step() === 'review') this.checkReviewLocalFolder();
     if (!this.remotePathChosen && this.localIsSource()) this.suggestRemotePath(baseName(path));
   }
 
@@ -1208,6 +1230,7 @@ export class WizardState {
     this.previewLocalStatus.set('checking');
     void this.service
       .localFolderExists(localPath)
+      .catch(() => null)
       .then(exists => {
         if (
           this.closing ||
@@ -1220,17 +1243,7 @@ export class WizardState {
         ) {
           return;
         }
-        this.previewLocalStatus.set(exists === false ? 'missing' : 'ready');
-      })
-      .catch(() => {
-        if (
-          !this.closing &&
-          !this.closed &&
-          token === this.previewLocalCheckToken &&
-          this.step() === 'review'
-        ) {
-          this.previewLocalStatus.set('ready');
-        }
+        this.previewLocalStatus.set(exists === null ? 'unavailable' : exists ? 'ready' : 'missing');
       });
   }
 
@@ -1371,6 +1384,7 @@ export class WizardState {
       this.closing ||
       this.step() !== 'review' ||
       this.saveUnconfirmed() ||
+      this.destinationPending() ||
       this.previewBlocksStart() ||
       this.reviewTargetChanged() ||
       this.previewLocalStatus() !== 'ready'
@@ -1378,6 +1392,7 @@ export class WizardState {
       return;
     const input = this.buildInput();
     if (!input) return;
+    const destination = this.destination();
     const controller = new AbortController();
     this.previewAbort = controller;
     this.preview.set({ state: 'running' });
@@ -1389,11 +1404,16 @@ export class WizardState {
         executeId => {
           if (!controller.signal.aborted) this.preview.set({ state: 'running', executeId });
         },
-        { signal: controller.signal, resync: this.initialResync(input, true) }
+        {
+          signal: controller.signal,
+          resync: this.initialResync(input, true),
+          ...(destination === 'profile' ? { destination } : {}),
+        }
       )
       .then(result => {
-        if (controller.signal.aborted) next = { state: 'idle' };
-        else if (result) next = { state: 'done', result };
+        if (controller.signal.aborted || destination !== this.destination())
+          next = { state: 'idle' };
+        else if (result) next = { state: 'done', result, destination };
       })
       .catch(error => {
         next = this.previewFailure(error);
@@ -1401,7 +1421,12 @@ export class WizardState {
       .finally(() => {
         this.previewAbort = undefined;
         this.previewTask = undefined;
-        if (controller.signal.aborted && next.state === 'done') next = { state: 'idle' };
+        if (
+          next.state === 'done' &&
+          (controller.signal.aborted || destination !== this.destination())
+        ) {
+          next = { state: 'idle' };
+        }
         this.preview.set(next);
       });
     await this.previewTask;
@@ -1451,6 +1476,7 @@ export class WizardState {
     if (
       this.closing ||
       this.step() !== 'review' ||
+      this.destinationPending() ||
       this.previewBlocksStart() ||
       this.reviewTargetChanged()
     )
@@ -1460,6 +1486,20 @@ export class WizardState {
     const input = pending?.input ?? this.buildInput();
     if (!p || !input) return;
     const destination = pending?.destination ?? this.destination();
+    const preview = this.preview();
+    if (
+      !pending &&
+      preview.state === 'done' &&
+      (preview.destination !== destination ||
+        (p.firstRunResync && destination === 'profile' && !preview.result.profileSnapshotId))
+    ) {
+      void this.cancelPreview();
+      return;
+    }
+    const profileSnapshotId =
+      destination === 'profile'
+        ? (pending?.profileSnapshotId ?? this.previewResult()?.profileSnapshotId)
+        : undefined;
     const resync =
       pending?.resync ?? this.initialResync(input, input.config.rclone['dry_run'] === true);
     const startOnLogin =
@@ -1474,22 +1514,38 @@ export class WizardState {
       const result = await this.service.apply(input, p, {
         destination,
         resync,
+        ...(profileSnapshotId ? { profileSnapshotId } : {}),
         ...(saveAttempt ? { saveAttempt } : {}),
         startOnLogin,
         onStarted: id => this.workingExecuteId.set(id),
       });
       this.result.set(result);
       this.applyFailed.set(!result);
-      if (result) this.pendingSave.set(null);
+      if (result) {
+        this.pendingSave.set(null);
+        this.preview.set({ state: 'idle' });
+      }
       this.step.set(result ? 'done' : 'review');
       if (result) void this.refreshSetups();
+      else this.checkReviewLocalFolder();
     } catch (error) {
       if (resync && saveAttempt?.unconfirmed) {
-        this.pendingSave.set({ input, destination, resync, startOnLogin, attempt: saveAttempt });
+        this.pendingSave.set({
+          input,
+          destination,
+          resync,
+          profileSnapshotId,
+          startOnLogin,
+          attempt: saveAttempt,
+        });
+      } else {
+        this.pendingSave.set(null);
       }
       this.applyFailed.set(true);
       this.notifications.showError(error);
       this.step.set('review');
+      this.checkReviewLocalFolder();
+      if (isBisyncTargetChanged(error)) void this.cancelPreview();
     }
   }
 

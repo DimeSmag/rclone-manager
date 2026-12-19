@@ -13,6 +13,7 @@ import {
 } from 'rxjs';
 import {
   BATCH_OP_LABELS,
+  BISYNC_TARGET_CHANGED,
   BisyncResyncOptions,
   JOB_STATUS,
   REMOTE_CONFIG_KEYS,
@@ -23,6 +24,7 @@ import {
   QuickRunInput,
   RepairSheetType,
   SyncOperationType,
+  isBisyncTargetChanged,
 } from '@app/types';
 import { TauriBaseService } from '../infrastructure/platform/tauri-base.service';
 import { isAndroid } from '../infrastructure/platform/api-client.service';
@@ -148,8 +150,17 @@ export interface WizardSaveAttempt {
 const ORIGIN = 'quickrun';
 
 const JOB_OBSERVATION_TIMEOUT_MS = 30_000;
-const BISYNC_TARGET_CHANGED = 'backendErrors.operations.bisyncTargetChanged';
 const HOME_LABEL = 'titlebar.home';
+
+function isUnsavedProfileRejection(rejection: string | undefined): boolean {
+  if (!rejection?.startsWith('{')) return false;
+  try {
+    const error = JSON.parse(rejection);
+    return error?.key === BISYNC_TARGET_CHANGED && error.params?.wizardProfileMissing === 'true';
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Real data and actions behind the "What do you want to do?" wizard. Everything it shows comes
@@ -397,7 +408,11 @@ export class WizardService extends TauriBaseService {
     input: QuickRunInput,
     previewName: string,
     onStarted?: (executeId: string) => void,
-    options: { signal?: AbortSignal; resync?: BisyncResyncOptions } = {}
+    options: {
+      signal?: AbortSignal;
+      resync?: BisyncResyncOptions;
+      destination?: WizardDestination;
+    } = {}
   ): Promise<PreviewResult | null> {
     const { signal, resync } = options;
     if (signal?.aborted) return null;
@@ -405,17 +420,25 @@ export class WizardService extends TauriBaseService {
     if (input.operationType === 'bisync' && (!resync || resync.backendName !== backendName)) {
       throw new Error(BISYNC_TARGET_CHANGED);
     }
-    const preview = { backendName, executeId: generatePrefixedId('preview') };
+    const profile = options.destination === 'profile' && input.operationType === 'bisync';
+    const preview = {
+      backendName,
+      executeId: generatePrefixedId('preview'),
+      ...(profile ? { profile: true } : {}),
+    };
+    const draft = { ...asDryRun(input), name: previewName };
+    if (profile) draft.config.app = { ...input.config.app, showOnTray: false };
     let saved: QuickRunSaveResult | null;
     try {
       saved = await this.quickRuns.save(
-        { ...asDryRun(input), name: previewName },
+        draft,
         backendName,
         true,
         preview,
         ...(resync ? [resync.backendRevision] : [])
       );
-    } catch {
+    } catch (error) {
+      if (isBisyncTargetChanged(error)) throw error;
       const removeUnconfirmed = async (): Promise<void> => {
         if (!(await this.quickRuns.remove('', backendName, preview))) {
           throw new WizardPreviewError(
@@ -447,7 +470,8 @@ export class WizardService extends TauriBaseService {
       if (signal?.aborted || saved.automationError) return null;
       const confirmed =
         resync && input.operationType === 'bisync' ? { ...resync, dryRun: true } : undefined;
-      const execution = await this.quickRuns.start(saved.id, confirmed, preview).catch(() => {
+      const execution = await this.quickRuns.start(saved.id, confirmed, preview).catch(error => {
+        if (isBisyncTargetChanged(error)) throw error;
         awaitingStop = true;
         return null;
       });
@@ -488,7 +512,11 @@ export class WizardService extends TauriBaseService {
           ? await this.jobs.getJobReport(job.jobid).catch(() => null)
           : null;
         const stats = await this.jobs.getJobStats(job.jobid, job.execute_id).catch(() => null);
-        return buildPreview(input.operationType, { ...job.stats, ...stats }, report);
+        const result = buildPreview(input.operationType, { ...job.stats, ...stats }, report);
+        if (profile && !execution.profileSnapshotId) throw new Error(BISYNC_TARGET_CHANGED);
+        return execution.profileSnapshotId
+          ? { ...result, profileSnapshotId: execution.profileSnapshotId }
+          : result;
       } catch (error) {
         if (signal?.aborted) return null;
         throw error;
@@ -550,6 +578,7 @@ export class WizardService extends TauriBaseService {
       startOnLogin?: boolean;
       onStarted?: (executeId: string) => void;
       resync?: BisyncResyncOptions;
+      profileSnapshotId?: string;
       saveAttempt?: WizardSaveAttempt;
     } = {}
   ): Promise<WizardApplyResult | null> {
@@ -570,15 +599,26 @@ export class WizardService extends TauriBaseService {
           backendName,
           ...(resync ? [resync.backendRevision] : [])
         )
-        .catch(error => {
-          if (resync && (error instanceof Error ? error.message : error) === BISYNC_TARGET_CHANGED)
+        .catch(async error => {
+          if (resync && isBisyncTargetChanged(error)) {
+            await (options.destination === 'profile'
+              ? this.refreshProfileResyncTarget()
+              : this.quickRuns.refreshResyncTarget());
             throw error;
+          }
           console.warn('[Wizard] Could not prepare the folders:', error);
         });
 
     const result =
       options.destination === 'profile'
-        ? await this.startProfile(input, backendName, options.onStarted, resync, attempt)
+        ? await this.startProfile(
+            input,
+            backendName,
+            options.onStarted,
+            resync,
+            attempt,
+            options.profileSnapshotId
+          )
         : await this.startQuickRun(input, backendName, options.onStarted, resync, attempt);
     if (!result) return null;
 
@@ -615,7 +655,7 @@ export class WizardService extends TauriBaseService {
         ? await this.quickRuns
             .save(input, backendName, true, undefined, resync.backendRevision, attempt.id)
             .catch(error => {
-              attempt.unconfirmed = true;
+              if (!isBisyncTargetChanged(error)) attempt.unconfirmed = true;
               throw error;
             })
         : await this.quickRuns.save(input, backendName);
@@ -659,7 +699,8 @@ export class WizardService extends TauriBaseService {
     backendName: string,
     onStarted?: (executeId: string) => void,
     resync?: BisyncResyncOptions,
-    attempt?: WizardSaveAttempt
+    attempt?: WizardSaveAttempt,
+    profileSnapshotId?: string
   ): Promise<WizardApplyResult | null> {
     const { remoteName, operationType } = input;
     const profile =
@@ -667,26 +708,47 @@ export class WizardService extends TauriBaseService {
       buildPlanProfile(input, await this.remoteSettings(remoteName, backendName));
     if (!profile) return null;
     if (attempt) attempt.profile = profile;
-    const automationError =
-      resync && attempt
-        ? await this.appSettings
-            .saveRemoteSettings(
-              remoteName,
-              profile.settings,
-              backendName,
-              true,
-              resync.backendRevision,
-              { name: profile.name, saveId: attempt.id }
-            )
-            .catch(error => {
-              if (this.commandRejection(error) === undefined) attempt.unconfirmed = true;
-              if (!attempt.unconfirmed) attempt.profile = undefined;
-              throw error;
-            })
-        : await this.appSettings.saveRemoteSettings(remoteName, profile.settings, backendName);
-    if (automationError && !resync) throw new Error(automationError);
-    if (automationError || attempt?.unconfirmed) {
-      return { destination: 'profile', backendName, name: profile.name, execution: null };
+    if (resync && attempt) {
+      const saved = await this.appSettings
+        .saveRemoteSettings(
+          remoteName,
+          profile.settings,
+          backendName,
+          true,
+          resync.backendRevision,
+          {
+            name: profile.name,
+            saveId: attempt.id,
+            ...(profileSnapshotId ? { profileSnapshotId } : {}),
+          }
+        )
+        .catch(async error => {
+          const rejection = this.commandRejection(error);
+          if (isUnsavedProfileRejection(rejection)) {
+            attempt.unconfirmed = false;
+            attempt.profile = undefined;
+            await this.refreshProfileResyncTarget();
+            throw new Error(BISYNC_TARGET_CHANGED, { cause: error });
+          }
+          if (isBisyncTargetChanged(error)) {
+            if (!attempt.unconfirmed) attempt.profile = undefined;
+            await this.refreshProfileResyncTarget();
+            throw error;
+          }
+          if (rejection === undefined) attempt.unconfirmed = true;
+          if (!attempt.unconfirmed) attempt.profile = undefined;
+          throw error;
+        });
+      if (saved.automationError || saved.recovered || attempt.unconfirmed) {
+        return { destination: 'profile', backendName, name: saved.profileName, execution: null };
+      }
+    } else {
+      const automationError = await this.appSettings.saveRemoteSettings(
+        remoteName,
+        profile.settings,
+        backendName
+      );
+      if (automationError) throw new Error(automationError);
     }
 
     let execution: WizardExecution;
@@ -713,6 +775,7 @@ export class WizardService extends TauriBaseService {
             source: 'dashboard',
             backendName,
             ...(resync ? { resync, executeId } : {}),
+            ...(profileSnapshotId ? { profileSnapshotId } : {}),
           }
         );
         if (executeId) {
@@ -725,10 +788,19 @@ export class WizardService extends TauriBaseService {
         }
       } catch (error) {
         if (!resync) throw error;
-        execution = this.isUnconfirmedStart(error) ? { executeId, startUnconfirmed: true } : {};
+        if (isBisyncTargetChanged(error)) {
+          await this.refreshProfileResyncTarget();
+          execution = {};
+        } else {
+          execution = this.isUnconfirmedStart(error) ? { executeId, startUnconfirmed: true } : {};
+        }
       }
     }
     return { destination: 'profile', backendName, name: profile.name, execution };
+  }
+
+  private async refreshProfileResyncTarget(): Promise<void> {
+    await Promise.allSettled([this.backend.loadBackends(), this.remoteFacade.refreshAll()]);
   }
 
   /**

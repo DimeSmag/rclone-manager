@@ -3290,6 +3290,7 @@
         "title": "Veja antes o que vai acontecer",
         "description": "Um teste compara os dois lados e lista cada arquivo que copiaria, substituiria ou apagaria. Nenhum arquivo é alterado.",
         "bisyncMissingLocal": "A pasta local ainda não existe, então não é possível iniciar um teste sem criá-la. Você ainda pode configurar — a pasta será criada ao iniciar.",
+        "bisyncLocalUnavailable": "O teste exige uma pasta local que já exista. Verifique o caminho e as permissões da pasta.",
         "run": "Mostrar o que vai mudar",
         "running": "Comparando arquivos…",
         "checked": {

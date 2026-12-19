@@ -433,17 +433,17 @@ impl JobCache {
         .map(|_| ())
     }
 
-    pub(crate) async fn get_execution_status(
+    pub(crate) async fn get_execution_state(
         &self,
         jobid: u64,
         execute_id: Option<&str>,
-    ) -> Option<JobStatus> {
+    ) -> Option<(JobStatus, Option<chrono::DateTime<chrono::Utc>>)> {
         self.jobs
             .read()
             .await
             .get(&jobid)
             .filter(|job| execute_id.is_none_or(|id| job.execute_id.as_deref() == Some(id)))
-            .map(|job| job.status.clone())
+            .map(|job| (job.status.clone(), job.end_time))
     }
 
     pub async fn get_job(&self, jobid: u64) -> Option<JobInfo> {
@@ -1160,7 +1160,7 @@ mod tests {
         cache.add_job(job).await;
         assert!(
             cache
-                .get_execution_status(1, Some("old-execution"))
+                .get_execution_state(1, Some("old-execution"))
                 .await
                 .is_none()
         );
@@ -1185,8 +1185,8 @@ mod tests {
         assert_eq!(unchanged.stats_revision, 0);
         assert!(unchanged.stats.is_none());
         assert_eq!(
-            cache.get_execution_status(1, Some("new-execution")).await,
-            Some(JobStatus::Running)
+            cache.get_execution_state(1, Some("new-execution")).await,
+            Some((JobStatus::Running, None))
         );
     }
 

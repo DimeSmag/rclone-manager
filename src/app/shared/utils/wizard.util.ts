@@ -863,6 +863,7 @@ export interface PreviewGroup {
 }
 
 export interface PreviewResult {
+  readonly profileSnapshotId?: string;
   readonly counts: PreviewCounts;
   /** Only groups that have files. */
   readonly groups: readonly PreviewGroup[];

@@ -3323,6 +3323,7 @@
         "title": "Najprv si pozrite, čo sa stane",
         "description": "Skúšobné spustenie porovná obe strany a vypíše každý súbor, ktorý by skopírovalo, nahradilo alebo vymazalo. Žiadny súbor sa nezmení.",
         "bisyncMissingLocal": "Lokálny priečinok ešte neexistuje, takže skúšobné spustenie nemožno vykonať bez jeho vytvorenia. Aj tak to môžete nastaviť – priečinok sa vytvorí pri spustení.",
+        "bisyncLocalUnavailable": "Skúšobné spustenie vyžaduje existujúci lokálny priečinok. Skontrolujte cestu k priečinku a prístupové práva.",
         "run": "Ukázať, čo sa zmení",
         "running": "Porovnávame súbory…",
         "checked": {

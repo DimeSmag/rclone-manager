@@ -3,6 +3,7 @@ import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { Observable, of } from 'rxjs';
+import { BISYNC_TARGET_CHANGED } from '@app/types';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { MatSelectHarness } from '@angular/material/select/testing';
 import { MatIconTestingModule } from '@angular/material/icon/testing';
@@ -1733,6 +1734,195 @@ describe('WizardState', () => {
     });
     await state.runPreview();
     expect(wizard.preview).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an existing directory for preview and rechecks it after a failed Apply', async () => {
+    wizard.localFolderExists.mockResolvedValueOnce(null).mockResolvedValueOnce(true);
+    const state = await create(null, true);
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('unavailable');
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    wizard.apply.mockRejectedValueOnce(new Error('Saving failed'));
+    await state.apply();
+    await settle();
+    expect(state.step()).toBe('review');
+    expect(wizard.localFolderExists).toHaveBeenCalledTimes(2);
+    expect(state.previewLocalStatus()).toBe('ready');
+    wizard.preview.mockResolvedValueOnce(null);
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledOnce();
+  });
+
+  it('passes a successful profile preview snapshot to Apply and clears it on target change', async () => {
+    const state = await create(null, true);
+    state.destination.set('profile');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    wizard.preview.mockResolvedValueOnce({
+      counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+      fileLevel: false,
+      profileSnapshotId: 'snapshot',
+    });
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ destination: 'profile' })
+    );
+    wizard.apply.mockRejectedValueOnce(new Error(BISYNC_TARGET_CHANGED));
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ profileSnapshotId: 'snapshot' })
+    );
+    expect(state.previewResult()).toBeNull();
+    expect(state.step()).toBe('review');
+    expect(state.saveUnconfirmed()).toBe(false);
+  });
+
+  it.each(['profile', 'quick_run'] as const)(
+    'blocks Review actions while the initial %s destination is loading',
+    async destination => {
+      const settings = deferred<{
+        afterRemote: boolean;
+        setting: typeof destination;
+        destination: typeof destination;
+        showMascot: boolean;
+      }>();
+      wizard.settings.mockReturnValueOnce(settings.promise);
+      const state = await create();
+      state.destination.set(destination === 'profile' ? 'quick_run' : 'profile');
+      state.init();
+      await settle();
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      await settle();
+      expect(state.step()).toBe('review');
+      await state.runPreview();
+      await state.apply();
+      expect(wizard.preview).not.toHaveBeenCalled();
+      expect(wizard.apply).not.toHaveBeenCalled();
+
+      settings.resolve({ afterRemote: true, setting: destination, destination, showMascot: false });
+      await settle();
+      expect(state.destination()).toBe(destination);
+      expect(state.destinationPending()).toBe(false);
+    }
+  );
+
+  it.each(['profile', 'quick_run'] as const)(
+    'discards both pending and completed previews when switching away from %s',
+    async initial => {
+      const state = await create();
+      state.destination.set(initial);
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      await settle();
+
+      const preview = {
+        counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+        groups: [],
+        matched: 0,
+        fileLevel: false,
+        ...(initial === 'profile' ? { profileSnapshotId: 'old-snapshot' } : {}),
+      };
+      wizard.preview.mockResolvedValueOnce(preview);
+      await state.runPreview();
+      expect(state.previewResult()).toEqual(preview);
+
+      const next = initial === 'profile' ? 'quick_run' : 'profile';
+      const save = deferred<void>();
+      const resolve = deferred<typeof next>();
+      wizard.saveDestination.mockReturnValueOnce(save.promise);
+      wizard.resolveDestination.mockReturnValueOnce(resolve.promise);
+      const changing = state.setDestinationSetting(next);
+      await state.runPreview();
+      await state.apply();
+      save.resolve();
+      await settle();
+      await state.apply();
+      expect(wizard.preview).toHaveBeenCalledOnce();
+      expect(wizard.apply).not.toHaveBeenCalled();
+      resolve.resolve(next);
+      await changing;
+      expect(state.previewResult()).toBeNull();
+
+      const late = deferred<typeof preview>();
+      wizard.preview.mockReturnValueOnce(late.promise);
+      const running = state.runPreview();
+      await settle();
+      wizard.resolveDestination.mockResolvedValueOnce(initial);
+      await state.setDestinationSetting(initial);
+      const options = wizard.preview.mock.calls[1][3];
+      expect(options.signal.aborted).toBe(true);
+      await state.apply();
+      expect(wizard.apply).not.toHaveBeenCalled();
+      late.resolve(preview);
+      await running;
+      expect(state.previewResult()).toBeNull();
+    }
+  );
+
+  it('unlocks Review after the backend rules out a save with a stale snapshot', async () => {
+    const state = await create();
+    state.destination.set('profile');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    const preview = {
+      counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+      fileLevel: false,
+      profileSnapshotId: 'stale',
+    };
+    wizard.preview
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, profileSnapshotId: 'fresh' });
+    await state.runPreview();
+    wizard.apply
+      .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = true;
+        throw new Error('Lost save response');
+      })
+      .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = false;
+        throw new Error(BISYNC_TARGET_CHANGED);
+      })
+      .mockResolvedValueOnce({ destination: 'profile', name: 'Notes', execution: null });
+    await state.apply();
+    expect(state.saveUnconfirmed()).toBe(true);
+    await state.apply();
+    expect(state.saveUnconfirmed()).toBe(false);
+    expect(state.previewResult()).toBeNull();
+    await settle();
+    await state.runPreview();
+    expect(state.previewResult()?.profileSnapshotId).toBe('fresh');
+    await state.apply();
+    const [, , retry] = wizard.apply.mock.calls[1];
+    const [, , confirmed] = wizard.apply.mock.calls[2];
+    expect(retry.profileSnapshotId).toBe('stale');
+    expect(confirmed.profileSnapshotId).toBe('fresh');
+    expect(confirmed.saveAttempt.id).not.toBe(retry.saveAttempt.id);
   });
 
   it.each(['profile', 'quick_run'] as const)(

@@ -193,7 +193,10 @@
             matButton="filled"
             data-tone="primary"
             [disabled]="
-              s.blockedByMountPlugin() || s.previewBlocksStart() || s.reviewTargetChanged()
+              s.blockedByMountPlugin() ||
+              s.previewBlocksStart() ||
+              s.destinationPending() ||
+              s.reviewTargetChanged()
             "
             (click)="s.apply()"
           >

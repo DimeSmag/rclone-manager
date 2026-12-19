@@ -12,7 +12,7 @@ use crate::utils::json_helpers::{
 };
 use crate::utils::json_helpers::{interpolate_shell_commands, interpolate_value};
 use crate::utils::types::remotes::helper_config_keys;
-use crate::utils::types::remotes::{OperationType, ProfileConfig};
+use crate::utils::types::remotes::{OperationType, ProfileConfig, RemoteSettings};
 use crate::utils::types::state::RcloneState;
 
 /// Credential-related key fragments that are always masked in operation logs.
@@ -108,6 +108,16 @@ pub async fn resolve_profile_settings(
             "backendErrors.backup.vssOperationUnsupported"
         ));
     }
+    let params = parse_remote_profile_config(config, &settings, remote_name, operation)?;
+    Ok(ResolvedProfile { backend, params })
+}
+
+pub(crate) fn parse_remote_profile_config(
+    config: &ProfileConfig,
+    settings: &RemoteSettings,
+    remote_name: &str,
+    operation: OperationType,
+) -> Result<CommonConfigParams, String> {
     // Only provider-defined option collections cross the dynamic JSON boundary.
     let options = json!({
         "name": remote_name,
@@ -116,14 +126,13 @@ pub async fn resolve_profile_settings(
         "backendConfigs": settings.backend_configs,
         "runtimeRemoteConfigs": settings.runtime_remote_configs,
     });
-    let params = if operation == OperationType::Bisync {
+    if operation == OperationType::Bisync {
         let mut config = config.clone();
         crate::utils::json_helpers::normalize_bisync_config(&mut config.rclone);
-        parse_profile_config(&config, &options)?
+        parse_profile_config(&config, &options)
     } else {
-        parse_profile_config(config, &options)?
-    };
-    Ok(ResolvedProfile { backend, params })
+        parse_profile_config(config, &options)
+    }
 }
 
 /// Determines if the given fs path is a directory using operations/stat.

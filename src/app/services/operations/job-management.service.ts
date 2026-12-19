@@ -374,6 +374,7 @@ export class JobManagementService extends TauriBaseService {
       backendName?: string;
       resync?: BisyncResyncOptions;
       executeId?: string;
+      profileSnapshotId?: string;
     }
   ): Promise<number> {
     const lowercaseType = transferType.toLowerCase();

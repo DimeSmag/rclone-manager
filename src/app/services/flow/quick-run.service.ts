@@ -9,6 +9,7 @@ import {
   OperationExecutionResult,
   BisyncResyncOptions,
   JOB_STATUS,
+  isBisyncTargetChanged,
   quickRunIdOf,
 } from '@app/types';
 import { JobManagementService } from '../operations/job-management.service';
@@ -16,6 +17,7 @@ import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
 import { ModalService } from '../ui/modal.service';
 import { EventListenersService } from '../infrastructure/system/event-listeners.service';
+import { BackendService } from '../infrastructure/system/backend.service';
 import { CoalescedTask } from 'src/app/shared/utils/coalesced-task.util';
 import { findUniqueName } from '../remote/utils/unique-name.util';
 
@@ -26,6 +28,7 @@ export interface QuickRunSaveResult extends QuickRun {
 export interface QuickRunPreview {
   backendName: string;
   executeId: string;
+  profile?: boolean;
 }
 
 /**
@@ -38,6 +41,7 @@ export class QuickRunService extends TauriBaseService {
   private readonly serveService = inject(ServeManagementService);
   private readonly modalService = inject(ModalService);
   private readonly eventListeners = inject(EventListenersService);
+  private readonly backend = inject(BackendService);
   private readonly destroyRef = inject(DestroyRef);
 
   private readonly _quickRuns = signal<QuickRun[]>([]);
@@ -208,6 +212,10 @@ export class QuickRunService extends TauriBaseService {
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
+      if ((wizardSaveId || preview) && isBisyncTargetChanged(err)) {
+        await this.refreshResyncTarget();
+        throw err;
+      }
       if ((wizardSaveId || preview) && this.commandRejection(err) === undefined) throw err;
       return null;
     } finally {
@@ -316,11 +324,20 @@ export class QuickRunService extends TauriBaseService {
         return result;
       } catch (err) {
         console.error('[QuickRunService] start_quick_run failed:', err);
+        if (resync && isBisyncTargetChanged(err)) {
+          await this.refreshResyncTarget();
+          if (preview) throw err;
+          return null;
+        }
         if (resync && !preview) await this.refresh();
         if ((preview || executeId) && this.isUnconfirmedStart(err)) throw err;
         return null;
       }
     });
+  }
+
+  async refreshResyncTarget(): Promise<void> {
+    await Promise.allSettled([this.backend.loadBackends(), this.refresh()]);
   }
 
   /** Stop a Quick Run, or confirm that an identified preview execution has stopped. */

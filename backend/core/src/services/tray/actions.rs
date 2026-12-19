@@ -131,6 +131,8 @@ fn profile_params(remote_name: &str, profile_name: &str) -> ProfileParams {
         source: Some(Origin::Dashboard),
         no_cache: None,
         scoped_targets: None,
+        wizard_execute_id: None,
+        profile_snapshot_id: None,
         execute_id: None,
     }
 }

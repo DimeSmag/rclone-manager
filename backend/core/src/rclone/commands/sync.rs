@@ -993,13 +993,15 @@ async fn submit_transfer_batch_inner(
 
     if !metadata.preview
         && let Some(Starter::QuickRun {
-            id,
-            workflow: None,
-            ..
+            id, workflow: None, ..
         }) = &metadata.starter
         && app
             .try_state::<crate::rclone::backend::BackendManager>()
-            .is_some_and(|manager| manager.quick_run_launches_for(&backend.name).is_deleting(id))
+            .is_some_and(|manager| {
+                manager
+                    .quick_run_launches_for(&backend.name)
+                    .is_deleting(id)
+            })
     {
         return Err(
             crate::localized_error!("backendErrors.automation.quickRunNotFound", "id" => id),
@@ -1047,7 +1049,51 @@ pub(crate) fn validate_bisync_target(
     Ok(())
 }
 
+/// Encodes a directory bisync target for preview comparison, with the launch flags held constant.
+pub(crate) fn bisync_preview_payload(common: &CommonConfigParams) -> Result<Value, String> {
+    let [source] = common.source.as_slice() else {
+        return Err(invalid_option("source"));
+    };
+    GenericTransferParams {
+        source: source.clone(),
+        dest: common.dest.clone(),
+        rclone_config: common.rclone_config.clone(),
+        filter_options: common.filter_options.clone(),
+        backend_options: common.backend_options.clone(),
+        runtime_remote_options: common.runtime_remote_options.clone(),
+        transfer_type: OperationType::Bisync,
+        is_dir: true,
+        dry_run: Some(false),
+        resync: None,
+    }
+    .to_rclone_body(false)
+}
+
+pub(crate) fn validate_client_execution_id(id: &str, prefix: &str) -> Result<(), String> {
+    if id.len() <= 64
+        && id.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        Ok(())
+    } else {
+        Err(invalid_option("executeId"))
+    }
+}
+
 fn validate_profile_resync(operation: OperationType, params: &ProfileParams) -> Result<(), String> {
+    if params.profile_snapshot_id.is_some() && params.wizard_execute_id.is_none() {
+        return Err(invalid_option("profileSnapshotId"));
+    }
+    if let Some(id) = &params.wizard_execute_id {
+        if params.resync.is_none() {
+            return Err(invalid_option("executeId"));
+        }
+        validate_client_execution_id(id, "wizard-resync-")?;
+    }
     if let Some(resync) = &params.resync
         && (operation != OperationType::Bisync
             || matches!(
@@ -1082,7 +1128,14 @@ pub async fn start_profile_batch(
         transfer_type,
         expected_backend,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if params.profile_snapshot_id.is_some() {
+            crate::localized_error!("backendErrors.operations.bisyncTargetChanged")
+        } else {
+            error
+        }
+    })?;
 
     start_resolved_profile_batch(app, resolved, transfer_type, params).await
 }
@@ -1108,6 +1161,17 @@ pub(crate) async fn start_resolved_profile_batch(
             );
         }
         validate_bisync_target(resync, &backend, &common, dry_run)?;
+    }
+    if let Some(id) = &params.profile_snapshot_id {
+        crate::services::flow::quick_run::commands::validate_profile_preview(
+            &app,
+            &backend,
+            &params.remote_name,
+            id,
+            &common,
+            true,
+        )
+        .await?;
     }
 
     // A changed folder of one source has to be synced with the same folder of every other
@@ -1168,7 +1232,7 @@ pub(crate) async fn start_resolved_profile_batch(
     .with_origin(params.source)
     .with_no_cache(params.no_cache.unwrap_or(false))
     .with_dry_run(dry_run)
-    .with_execute_id(params.execute_id);
+    .with_execute_id(params.execute_id.or(params.wizard_execute_id));
     metadata.resync = params.resync;
 
     submit_transfer_batch(
@@ -1184,7 +1248,7 @@ pub(crate) async fn start_resolved_profile_batch(
 }
 
 #[cfg(test)]
-mod batch_tests {
+pub(crate) mod batch_tests {
     use super::*;
     use crate::rclone::backend::{BackendManager, runtime::RuntimeInfo};
     use crate::rclone::commands::common::{CommonConfigParams, parse_common_config};
@@ -1206,7 +1270,7 @@ mod batch_tests {
         }
     }
 
-    async fn read_rpc(listener: &TcpListener) -> (TcpStream, String, Value) {
+    pub(crate) async fn read_rpc(listener: &TcpListener) -> (TcpStream, String, Value) {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let (header_end, content_length, path) = loop {
@@ -1236,7 +1300,7 @@ mod batch_tests {
         (stream, path, body)
     }
 
-    async fn respond(mut stream: TcpStream, status: &str, body: Value) {
+    pub(crate) async fn respond(mut stream: TcpStream, status: &str, body: Value) {
         let body = body.to_string();
         stream.write_all(format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1366,6 +1430,411 @@ mod batch_tests {
                 .unwrap()
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn client_execution_ids_cannot_bind_to_an_active_automation() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::flow::quick_run::{
+            commands::{create_quick_run, start_quick_run},
+            types::{QuickRun, QuickRunInput, QuickRunPreview},
+        };
+
+        let cache = AutomationsCache::new();
+        let quick_run: QuickRun = serde_json::from_value(json!({
+            "id": "scheduled", "name": "Scheduled", "operationType": "bisync", "remoteName": "drive",
+            "config": {"app": {"autoStart": true}, "rclone": {"path1": "/local", "path2": "drive:folder"}}
+        })).unwrap();
+        let added = cache
+            .load_from_quick_runs(&[quick_run], "Local")
+            .await
+            .unwrap()
+            .added;
+        let id = &added[0].id;
+        let execution = cache
+            .try_start_automation(id, "Local", None, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .execution_id
+            .unwrap();
+        assert!(cache.bind_job_execution("Local", &execution, 27).await);
+        let before = cache.get_automation(id).await.unwrap();
+        let app = AppHandle::default();
+        app.manage(BackendManager::new());
+        app.manage(cache);
+        let backend = app.state::<BackendManager>().get_active().await;
+        let resync = BisyncResyncOptions {
+            backend_name: backend.name.clone(),
+            backend_revision: backend.connection_revision,
+            path1: "/local".into(),
+            path2: "drive:folder".into(),
+            dry_run: true,
+            mode: None,
+        };
+        for request in [None, Some(resync.clone())] {
+            let params: ProfileParams = serde_json::from_value(json!({
+                "remoteName": "drive", "profileName": "Other", "resync": request,
+                "executeId": execution
+            }))
+            .unwrap();
+            assert!(params.execute_id.is_none());
+            assert_eq!(
+                start_profile_batch(app.clone(), OperationType::Bisync, params)
+                    .await
+                    .unwrap_err(),
+                invalid_option("executeId")
+            );
+        }
+        assert_eq!(
+            start_quick_run(
+                app.clone(),
+                "other".into(),
+                Some(resync),
+                None,
+                Some(execution.clone())
+            )
+            .await
+            .unwrap_err(),
+            invalid_option("executeId"),
+        );
+        let input: QuickRunInput = serde_json::from_value(json!({
+            "name": "Preview", "operationType": "bisync", "remoteName": "drive",
+            "config": {"rclone": {"path1": "/local", "path2": "drive:folder", "dry_run": true}}
+        }))
+        .unwrap();
+        let preview = QuickRunPreview {
+            backend_name: backend.name,
+            execute_id: execution,
+            profile: false,
+        };
+        assert_eq!(
+            create_quick_run(app.clone(), input, None, None, Some(preview), None, None)
+                .await
+                .unwrap_err(),
+            invalid_option("executeId")
+        );
+        let after = app
+            .state::<AutomationsCache>()
+            .get_automation(id)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn wizard_profile_preview_uses_the_first_resync_settings_and_rejects_changes() {
+        use crate::rclone::state::automations::AutomationsCache;
+        use crate::services::automation::{
+            engine::AutomationScheduler, runtime::RuntimeTasks, watcher::WatcherManager,
+        };
+        use crate::services::flow::quick_run::{
+            commands::{create_quick_run, delete_quick_run, start_quick_run},
+            types::{QuickRunInput, QuickRunPreview},
+        };
+        use crate::services::settings::{
+            AppSettingsManager, remote::manager::save_remote_settings, schema::AppSettings,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("profile-preview", "1.0.0")
+                .with_config_dir(temp.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = Backend::new_remote(
+            "Fixture",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let manager = BackendManager::new();
+        manager
+            .add(&settings, backend, Default::default())
+            .await
+            .unwrap();
+        manager.switch_to(&settings, "Fixture").await.unwrap();
+        manager
+            .set_runtime_info(
+                "Fixture",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let backend = manager.get_active().await;
+        let jobs = manager.job_cache_for("Fixture");
+        let remote = json!({
+            "name": "drive",
+            "runtimeRemoteConfigs": {"Default": {"drive": {"root_folder_id": "expected-root"}}},
+            "filterConfigs": {"Default": {"IncludeRule": ["*.txt"]}},
+            "backendConfigs": {"Default": {"Transfers": 2}}
+        });
+        settings
+            .sub_settings("remotes")
+            .unwrap()
+            .set("drive", &remote)
+            .unwrap();
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(manager);
+        app.manage(AutomationsCache::new());
+        app.manage(RuntimeTasks::default());
+        app.manage(AutomationScheduler::new());
+        app.manage(WatcherManager::new());
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+
+        let (captured, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let server = crate::utils::spawn(async move {
+            let mut next_id = 20;
+            loop {
+                let (stream, path, body) = read_rpc(&listener).await;
+                let response = match path.as_str() {
+                    "/operations/stat" => json!({"item": {"IsDir": true}}),
+                    "/job/batch" if body["_async"] == true => {
+                        next_id += 1;
+                        captured.send(body["inputs"][0].clone()).unwrap();
+                        json!({"jobid": next_id})
+                    }
+                    "/job/batch" => {
+                        json!({"results": [{"finished": false}, {}, {"transferred": []}]})
+                    }
+                    _ => panic!("Unexpected request: {path}"),
+                };
+                respond(stream, "200 OK", response).await;
+            }
+        });
+
+        let request = BisyncResyncOptions {
+            backend_name: backend.name,
+            backend_revision: backend.connection_revision,
+            path1: "/local".into(),
+            path2: "drive:folder".into(),
+            dry_run: false,
+            mode: None,
+        };
+        let preview = |name: &'static str, profile| {
+            let app = app.clone();
+            let request = request.clone();
+            let jobs = jobs.clone();
+            async move {
+                let preview = QuickRunPreview {
+                    backend_name: request.backend_name.clone(),
+                    execute_id: name.into(),
+                    profile,
+                };
+                let draft: QuickRunInput = serde_json::from_value(json!({
+                    "name": "Draft", "operationType": "bisync", "remoteName": "drive",
+                    "config": {"rclone": {"path1": "/local", "path2": "drive:folder", "dry_run": true}}
+                })).unwrap();
+                let id = create_quick_run(
+                    app.clone(),
+                    draft,
+                    None,
+                    None,
+                    Some(preview.clone()),
+                    Some(request.backend_revision.clone()),
+                    None,
+                )
+                .await
+                .unwrap()
+                .quick_run
+                .id;
+                let result = start_quick_run(
+                    app.clone(),
+                    id.clone(),
+                    Some(BisyncResyncOptions {
+                        dry_run: true,
+                        ..request
+                    }),
+                    Some(preview.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+                jobs.complete_job(result.job_id.unwrap(), true, None)
+                    .await
+                    .unwrap();
+                delete_quick_run(app, id, None, Some(preview), None)
+                    .await
+                    .unwrap();
+                result.profile_snapshot_id
+            }
+        };
+        let params = |id: &str| -> ProfileParams {
+            serde_json::from_value(json!({
+                "remoteName": "drive", "profileName": "TwoWay", "resync": request,
+                "executeId": "wizard-resync-1", "profileSnapshotId": id,
+            }))
+            .unwrap()
+        };
+        let store = app
+            .state::<AppSettingsManager>()
+            .sub_settings("remotes")
+            .unwrap();
+        let changed = crate::localized_error!("backendErrors.operations.bisyncTargetChanged");
+        let not_saved = crate::localized_error!("backendErrors.operations.bisyncTargetChanged", "wizardProfileMissing" => true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let token = preview("preview-profile", true).await.unwrap();
+            let dry_run = calls.recv().await.unwrap();
+            let draft = json!({"bisyncConfigs": {"TwoWay": {
+                "app": {}, "rclone": {"path1": "/local", "path2": "drive:folder"}
+            }}});
+            let save = |settings| {
+                save_remote_settings(
+                    app.clone(),
+                    "drive".into(),
+                    settings,
+                    Some(request.backend_name.clone()),
+                    Some(true),
+                    Some(request.backend_revision.clone()),
+                    Some(
+                        serde_json::from_value(json!({
+                            "name": "TwoWay", "saveId": "wizard-save-1", "profileSnapshotId": token,
+                        }))
+                        .unwrap(),
+                    ),
+                )
+            };
+            let inherited_changes = [
+                (
+                    "/runtimeRemoteConfigs/Default/drive/root_folder_id",
+                    json!("different-root"),
+                ),
+                ("/filterConfigs/Default/IncludeRule", json!(["*.jpg"])),
+                ("/backendConfigs/Default/Transfers", json!(4)),
+            ];
+            let inline_changes = [
+                ("_filter", json!({"MaxSize": 1024})),
+                ("_config", json!({"Checkers": 3})),
+            ];
+            for (path, value) in &inherited_changes {
+                let mut edited = remote.clone();
+                *edited.pointer_mut(path).unwrap() = value.clone();
+                store.set("drive", &edited).unwrap();
+                assert_eq!(save(draft.clone()).await.unwrap_err(), not_saved, "{path}");
+                assert!(
+                    store
+                        .get_value("drive")
+                        .unwrap()
+                        .get("bisyncConfigs")
+                        .is_none()
+                );
+            }
+            store.set("drive", &remote).unwrap();
+            for (key, options) in &inline_changes {
+                let mut edited = draft.clone();
+                edited["bisyncConfigs"]["TwoWay"]["rclone"][*key] = options.clone();
+                assert_eq!(save(edited).await.unwrap_err(), not_saved, "{key}");
+                assert!(
+                    store
+                        .get_value("drive")
+                        .unwrap()
+                        .get("bisyncConfigs")
+                        .is_none()
+                );
+            }
+            save(draft.clone()).await.unwrap();
+            let original = store.get_value("drive").unwrap();
+
+            for (path, value) in &inherited_changes {
+                let mut edited = original.clone();
+                *edited.pointer_mut(path).unwrap() = value.clone();
+                store.set("drive", &edited).unwrap();
+                // The original save ID still identifies the saved profile during recovery.
+                save(draft.clone()).await.unwrap();
+                assert_eq!(
+                    start_profile_batch(app.clone(), OperationType::Bisync, params(&token))
+                        .await
+                        .unwrap_err(),
+                    changed,
+                    "{path}"
+                );
+            }
+            for (key, options) in &inline_changes {
+                let mut edited = original.clone();
+                edited["bisyncConfigs"]["TwoWay"]["rclone"][*key] = options.clone();
+                store.set("drive", &edited).unwrap();
+                assert_eq!(
+                    start_profile_batch(app.clone(), OperationType::Bisync, params(&token))
+                        .await
+                        .unwrap_err(),
+                    changed,
+                    "{key}"
+                );
+            }
+            assert!(calls.try_recv().is_err());
+            let mut masked = original.clone();
+            masked["bisyncConfigs"]["TwoWay"]["rclone"]["_config"] = json!({"Transfers": 9});
+            store.set("drive", &masked).unwrap();
+            start_profile_batch(app.clone(), OperationType::Bisync, params(&token))
+                .await
+                .unwrap();
+            let first_run = calls.recv().await.unwrap();
+            assert_eq!(
+                dry_run["path2"],
+                "drive,root_folder_id='expected-root':folder"
+            );
+            assert_eq!(dry_run["_filter"]["IncludeRule"], json!(["*.txt"]));
+            assert_eq!(dry_run["_config"]["Transfers"], 2);
+            assert_eq!(dry_run["dryRun"], true);
+            assert_eq!(first_run["dry_run"], false);
+            for key in ["path1", "path2", "_filter", "_config", "resync"] {
+                assert_eq!(dry_run[key], first_run[key], "{key}");
+            }
+            assert_eq!(
+                start_profile_batch(app.clone(), OperationType::Bisync, params(&token))
+                    .await
+                    .unwrap_err(),
+                changed
+            );
+            assert!(preview("preview-quick-run", false).await.is_none());
+            let quick_run = calls.recv().await.unwrap();
+            assert_eq!(quick_run["path2"], "drive:folder");
+            assert!(quick_run.get("_filter").is_none());
+            assert!(quick_run["_config"].get("Transfers").is_none());
+
+            let preset: QuickRunInput = serde_json::from_value(json!({
+                "name": "TwoWay Quick Run", "operationType": "bisync", "remoteName": "drive",
+                "config": draft["bisyncConfigs"]["TwoWay"],
+            }))
+            .unwrap();
+            let saved = create_quick_run(app.clone(), preset, None, Some(true), None, None, None)
+                .await
+                .unwrap();
+            start_quick_run(
+                app.clone(),
+                saved.quick_run.id,
+                Some(request.clone()),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let first_quick_run = calls.recv().await.unwrap();
+            for key in ["path1", "path2", "_filter", "_config", "resync"] {
+                assert_eq!(quick_run[key], first_quick_run[key], "{key}");
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -1505,6 +1974,8 @@ mod batch_tests {
                         source: None,
                         no_cache: None,
                         scoped_targets: None,
+                        wizard_execute_id: None,
+                        profile_snapshot_id: None,
                         execute_id: None,
                     },
                 )
@@ -1620,7 +2091,7 @@ mod batch_tests {
                 respond(
                     stream,
                     "200 OK",
-                    json!({"jobids": ids, "executeId": "rclone"}),
+                    json!({"runningIds": ids, "finishedIds": [], "executeId": "rclone"}),
                 )
                 .await;
                 if attempt == 0 {
@@ -1783,6 +2254,7 @@ mod batch_tests {
             let preview = || QuickRunPreview {
                 backend_name: "Fixture".into(),
                 execute_id: "preview-exec".into(),
+                profile: false,
             };
             let resync = || BisyncResyncOptions {
                 backend_name: "Fixture".into(),
@@ -1821,7 +2293,7 @@ mod batch_tests {
             let mut without_dry_run = input.clone();
             without_dry_run.config["rclone"]["dry_run"] = json!(false);
             let unsafe_owner = QuickRunPreview {
-                execute_id: "unsafe-execution".into(),
+                execute_id: "preview-unsafe".into(),
                 ..preview()
             };
             let unsafe_preview = create(without_dry_run, Some(unsafe_owner.clone()))
@@ -1892,13 +2364,7 @@ mod batch_tests {
                 .await
                 .is_err()
             );
-            assert!(
-                previews
-                    .lock()
-                    .await
-                    .active
-                    .contains_key("unsafe-execution")
-            );
+            assert!(previews.lock().await.active.contains_key("preview-unsafe"));
             assert!(get_quick_run(&settings, &permanent).unwrap().is_some());
             // None of these requests should have reached rclone.
             assert!(
@@ -1955,7 +2421,7 @@ mod batch_tests {
                     respond(
                         stream,
                         "200 OK",
-                        json!({"jobids": [], "runningIds": [], "executeId": "rclone-session"}),
+                        json!({"finishedIds": [], "runningIds": [], "executeId": "rclone-session"}),
                     )
                     .await;
                 }
@@ -1965,19 +2431,21 @@ mod batch_tests {
                 respond(
                     stream,
                     "200 OK",
-                    json!({"jobids": if has_job { json!([7]) } else { json!([]) }, "runningIds": [], "executeId": "rclone-session"}),
+                    json!({"finishedIds": if has_job && finished { json!([7]) } else { json!([]) }, "runningIds": if has_job && !finished { json!([7]) } else { json!([]) }, "executeId": "rclone-session"}),
                 )
                 .await;
                 if has_job {
                     let (stream, path, body) = read_rpc(&listener).await;
-                    assert_eq!(path, "/job/batch");
-                    assert_eq!(body["inputs"], json!([{"_path": "job/status", "jobid": 7}]));
-                    respond(stream, "200 OK", json!({"results": [
-                        {"id": 7, "group": group, "finished": finished, "executeId": "rclone-session"}
-                    ]})).await;
+                    let status = json!({"id": 7, "group": group, "finished": finished, "executeId": "rclone-session"});
                     if finished {
+                        assert_eq!(path, "/job/status");
+                        assert_eq!(body["jobid"], 7);
+                        respond(stream, "200 OK", status).await;
                         return listener;
                     }
+                    assert_eq!(path, "/job/batch");
+                    assert_eq!(body["inputs"], json!([{"_path": "job/status", "jobid": 7}]));
+                    respond(stream, "200 OK", json!({"results": [status]})).await;
                     let (stream, path, body) = read_rpc(&listener).await;
                     assert_eq!(path, "/job/stopgroup");
                     assert_eq!(body["group"], group);
@@ -2180,6 +2648,8 @@ mod batch_tests {
             source: Some(Origin::Dashboard),
             no_cache: None,
             scoped_targets: None,
+            wizard_execute_id: None,
+            profile_snapshot_id: None,
             execute_id: None,
             resync: None,
         };
@@ -2304,7 +2774,7 @@ mod batch_tests {
                 Some(workflow),
                 None,
                 Some(request.clone()),
-                false,
+                None,
             )
             .await
             .unwrap_err()
@@ -2478,6 +2948,7 @@ mod batch_tests {
         let preview = QuickRunPreview {
             backend_name: "NAS".into(),
             execute_id: "preview-exec".into(),
+            profile: false,
         };
         let input = QuickRunInput {
             id: None,
@@ -2516,7 +2987,7 @@ mod batch_tests {
                 respond(
                     stream,
                     "200 OK",
-                    json!({"runningIds": [], "jobids": [], "executeId": "replacement"}),
+                    json!({"runningIds": [], "finishedIds": [], "executeId": "replacement"}),
                 )
                 .await;
             }
@@ -2524,7 +2995,7 @@ mod batch_tests {
         let (stopped, mut stop_requests) = tokio::sync::mpsc::unbounded_channel();
         let original_server = crate::utils::spawn(async move {
             let mut group = Value::Null;
-            let mut list_attempts = 0;
+            let mut status_attempts = 0;
             let mut finished = false;
             loop {
                 let (stream, path, body) = read_rpc(&original).await;
@@ -2535,13 +3006,10 @@ mod batch_tests {
                         group = body["_group"].clone();
                         json!({"jobid": 7})
                     }
-                    "/job/batch" if body["inputs"].as_array().unwrap().len() == 1 => {
-                        json!({"results": [status]})
-                    }
                     "/job/batch" => json!({"results": [status, {}, {"transferred": []}]}),
-                    "/job/list" => {
-                        list_attempts += 1;
-                        if list_attempts == 1 {
+                    "/job/status" => {
+                        status_attempts += 1;
+                        if status_attempts == 1 {
                             respond(
                                 stream,
                                 "500 Internal Server Error",
@@ -2550,7 +3018,7 @@ mod batch_tests {
                             .await;
                             continue;
                         }
-                        json!({"jobids": [7], "executeId": "original"})
+                        status
                     }
                     "/job/stopgroup" => {
                         assert_eq!(body["group"], group);
@@ -2558,7 +3026,6 @@ mod batch_tests {
                         finished = true;
                         json!({})
                     }
-                    "/job/status" => status,
                     _ => panic!("Unexpected request: {path}"),
                 };
                 respond(stream, "200 OK", response).await;
@@ -2588,7 +3055,7 @@ mod batch_tests {
                 .await
                 .unwrap();
 
-            // The old endpoint cannot confirm the first stop. The new one's empty list is irrelevant.
+            // Only the original endpoint can confirm the preview's status.
             let lost = crate::localized_error!("backendErrors.job.lost");
             assert_eq!(
                 stop_quick_run(
@@ -3017,6 +3484,7 @@ mod batch_tests {
             let preview = QuickRunPreview {
                 backend_name: "Fixture".into(),
                 execute_id: "preview-existing".into(),
+                profile: false,
             };
             let created = create_quick_run(
                 app.clone(),
@@ -3100,6 +3568,7 @@ mod batch_tests {
             let preview = QuickRunPreview {
                 backend_name: "Fixture".into(),
                 execute_id: format!("preview-{case}"),
+                profile: false,
             };
             let created = create_quick_run(
                 app.clone(),
@@ -3158,10 +3627,9 @@ mod batch_tests {
                 );
             });
 
-            let err =
-                start_quick_run(app, created.quick_run.id, Some(resync), Some(preview), None)
-                    .await
-                    .unwrap_err();
+            let err = start_quick_run(app, created.quick_run.id, Some(resync), Some(preview), None)
+                .await
+                .unwrap_err();
             server.await.unwrap();
             assert!(!missing_local.exists());
             match case {
@@ -3506,6 +3974,8 @@ mod batch_tests {
                     source: Some(Origin::Dashboard),
                     no_cache: None,
                     scoped_targets: None,
+                    wizard_execute_id: None,
+                    profile_snapshot_id: None,
                     execute_id: None,
                     resync,
                 };
@@ -3633,7 +4103,8 @@ mod batch_tests {
         assert!(!missing_local.exists());
         let missing_preview = crate::services::flow::quick_run::types::QuickRunPreview {
             backend_name: "Fixture".into(),
-            execute_id: "missing-local-preview".into(),
+            execute_id: "preview-missing-local".into(),
+            profile: false,
         };
         let created = crate::services::flow::quick_run::commands::create_quick_run(
             app.clone(),
@@ -4039,6 +4510,8 @@ mod batch_tests {
             source: None,
             no_cache: Some(true),
             scoped_targets: Some(vec![("drive:first/sub".into(), "target:backup/sub".into())]),
+            wizard_execute_id: None,
+            profile_snapshot_id: None,
             execute_id: None,
         };
         let result = tokio::time::timeout(

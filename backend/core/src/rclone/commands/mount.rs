@@ -609,6 +609,9 @@ pub async fn unmount_all_remotes(
 /// Mount a remote using a named profile
 /// Resolves all options (mount, vfs, filter, backend) from cached settings
 pub async fn mount_remote_profile(app: AppHandle, params: ProfileParams) -> Result<(), String> {
+    if params.wizard_execute_id.is_some() || params.profile_snapshot_id.is_some() {
+        return Err(super::sync::invalid_option("executeId"));
+    }
     if params.resync.is_some() {
         return Err(super::sync::invalid_option("resync"));
     }

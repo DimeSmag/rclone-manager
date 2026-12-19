@@ -222,6 +222,56 @@ describe('RemoteConfigStateService', () => {
   });
 
   describe('profile persistence', () => {
+    it('preserves a wizard save ID through editing and renaming and removes it from a duplicate', async () => {
+      const wizardSaveId = 'wizard-save-editor';
+      const initial = {
+        bisyncConfigs: {
+          Daily: {
+            app: { wizardSaveId },
+            rclone: { path1: '/local', path2: 'drive:docs' },
+          },
+        },
+      };
+      (service as unknown as { initialConfig: unknown }).initialConfig = initial;
+      setDialogData({ name: 'drive', remoteType: 'drive' });
+      service.initProfiles({ remoteType: 'drive' });
+      await service.selectProfile('bisync', 'Daily');
+      service.remoteConfigForm.get('bisyncConfig.autoStart')?.setValue(true);
+
+      expect(await service.saveRemoteProfiles('drive', 'bisync')).toBe(true);
+      const edited = {
+        app: { wizardSaveId, autoStart: true },
+        rclone: initial.bisyncConfigs.Daily.rclone,
+      };
+      const save = TestBed.inject(AppSettingsService).saveRemoteSettings;
+      expect(save).toHaveBeenLastCalledWith('drive', { bisyncConfigs: { Daily: edited } }, 'Local');
+
+      service.startEditProfile('bisync');
+      service.setProfileTempName('bisync', 'Renamed');
+      service.saveProfile('bisync');
+      expect(await service.saveRemoteProfiles('drive', 'bisync')).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(
+        'drive',
+        { bisyncConfigs: { Renamed: edited } },
+        'Local'
+      );
+
+      service.duplicateProfile('bisync', 'Renamed');
+      await vi.waitFor(() => expect(service.profileState().bisync.mode).toBe('edit'));
+      const copy = service.selectedProfileName().bisync ?? '';
+      expect(await service.saveRemoteProfiles('drive', 'bisync')).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(
+        'drive',
+        {
+          bisyncConfigs: {
+            Renamed: edited,
+            [copy]: { ...edited, app: { autoStart: true } },
+          },
+        },
+        'Local'
+      );
+    });
+
     // The backend turns a saved `X:/` into `X:` when it mounts, so the form keeps what was entered.
     it.each(['X:', 'X:\\', 'X:/'])(
       'saves a Windows mount destination %s as entered',

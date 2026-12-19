@@ -39,6 +39,7 @@
           appPill
           type="button"
           [selected]="state.destinationSetting() === option.id"
+          [disabled]="state.destinationPending()"
           (click)="state.setDestinationSetting(option.id)"
         >
           <mat-icon [svgIcon]="option.icon"></mat-icon>

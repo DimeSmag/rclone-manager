@@ -1041,9 +1041,12 @@ export class RemoteConfigStateService {
     if (!source) return;
     const existing = this.profileNamesMap()[t];
     const newName = findUniqueName(sourceName || 'profile', existing);
+    const copy = structuredClone(source);
+    const app = getAppCfg(copy);
+    if (app) delete app.wizardSaveId;
     this.profiles.update(p => ({
       ...p,
-      [t]: { ...p[t], [newName]: structuredClone(source) },
+      [t]: { ...p[t], [newName]: copy },
     }));
     void this.selectProfile(t, newName).then(() => {
       if (this.selectedProfileName()[t] === newName && this.profileFormOwners.get(t) === newName) {
@@ -1300,7 +1303,13 @@ export class RemoteConfigStateService {
       g = this.remoteConfigForm.get(`${t}Config`);
     if (!n || !g || this.profileFormOwners.get(t) !== n) return;
     if (!explicitSave && !g.dirty && !Object.hasOwn(this.profiles()[t], n)) return;
-    this.updateProfileConfig(t, n, this.buildProfileConfig(t, this.currentRemoteName(), g.value));
+    const config = this.buildProfileConfig(t, this.currentRemoteName(), g.value);
+    if (t === 'bisync') {
+      const saveId = getAppCfg(this.readProfileRecord(t, n))?.wizardSaveId;
+      const app = getAppCfg(config);
+      if (app && saveId) app.wizardSaveId = saveId;
+    }
+    this.updateProfileConfig(t, n, config);
     this.profileFormOwners.set(t, n);
   }
 

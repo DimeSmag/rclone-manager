@@ -4,13 +4,14 @@ import { signal } from '@angular/core';
 import { of, Subject, Observable, filter } from 'rxjs';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { QuickRunService } from './quick-run.service';
-import { QuickRun, QuickRunInput, SettingsChangeEvent } from '@app/types';
+import { BISYNC_TARGET_CHANGED, QuickRun, QuickRunInput, SettingsChangeEvent } from '@app/types';
 import { NotificationService } from '../ui/notification.service';
 import { ModalService } from '../ui/modal.service';
 import { JobManagementService } from '../operations/job-management.service';
 import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
 import { EventListenersService } from '../infrastructure/system/event-listeners.service';
+import { BackendService } from '../infrastructure/system/backend.service';
 import { TranslateService } from '@ngx-translate/core';
 import { BackendTranslationService } from '../i18n/backend-translation.service';
 import { ApiClientService } from '../infrastructure/platform/api-client.service';
@@ -21,6 +22,8 @@ describe('QuickRunService', () => {
   let invokeSpy: ReturnType<typeof vi.fn>;
   let systemSettingsChanged$: Subject<SettingsChangeEvent>;
   let backendSwitched$: Subject<string>;
+  const revision = signal('revision');
+  const loadBackends = vi.fn(async () => revision.set('new-revision'));
   let notificationSpy: {
     showSuccess: ReturnType<typeof vi.fn>;
     showError: ReturnType<typeof vi.fn>;
@@ -43,6 +46,8 @@ describe('QuickRunService', () => {
   beforeEach(() => {
     systemSettingsChanged$ = new Subject<SettingsChangeEvent>();
     backendSwitched$ = new Subject<string>();
+    revision.set('revision');
+    loadBackends.mockClear();
     notificationSpy = {
       showSuccess: vi.fn(),
       showError: vi.fn(),
@@ -57,6 +62,7 @@ describe('QuickRunService', () => {
         QuickRunService,
         { provide: NotificationService, useValue: notificationSpy },
         { provide: ModalService, useValue: modalSpy },
+        { provide: BackendService, useValue: { loadBackends, activeConnectionRevision: revision } },
         {
           provide: EventListenersService,
           useValue: {
@@ -480,22 +486,35 @@ describe('QuickRunService', () => {
       expect(invokeSpy).toHaveBeenCalledWith('list_quick_runs');
     });
 
-    it('refreshes the stored Quick Runs when a confirmed resync is rejected', async () => {
+    it('refreshes the connection and Quick Runs on rejection and waits for a new confirmation', async () => {
       invokeSpy.mockResolvedValueOnce([mockQuickRun]);
       await service.refresh();
-      invokeSpy.mockRejectedValueOnce(new Error('Target changed')).mockResolvedValueOnce([]);
-
-      await expect(
+      invokeSpy.mockClear();
+      const updated = { ...mockQuickRun, name: 'Updated run' };
+      invokeSpy
+        .mockRejectedValueOnce(new Error(BISYNC_TARGET_CHANGED))
+        .mockResolvedValueOnce([updated]);
+      const backend = TestBed.inject(BackendService);
+      const confirm = (): ReturnType<QuickRunService['start']> =>
         service.start('qr-1', {
           backendName: 'Local',
-          backendRevision: 'revision',
+          backendRevision: backend.activeConnectionRevision() ?? '',
           path1: '/a',
           path2: 'drive:a',
           dryRun: false,
-        })
-      ).resolves.toBeNull();
-      expect(service.quickRuns()).toEqual([]);
+        });
+      await expect(confirm()).resolves.toBeNull();
+      expect(service.quickRuns()).toEqual([updated]);
+      expect(loadBackends).toHaveBeenCalledOnce();
       expect(invokeSpy).toHaveBeenLastCalledWith('list_quick_runs');
+      expect(
+        invokeSpy.mock.calls.filter(([command]) => command === 'start_quick_run')
+      ).toHaveLength(1);
+
+      await confirm();
+      const starts = invokeSpy.mock.calls.filter(([command]) => command === 'start_quick_run');
+      expect(starts).toHaveLength(2);
+      expect(starts[1]?.[1]?.resync.backendRevision).toBe('new-revision');
     });
 
     it('leaves an exact stop failure for the wizard to report', async () => {

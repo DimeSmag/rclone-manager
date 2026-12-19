@@ -193,6 +193,7 @@ export interface RemoteConfigStepVisibility {
 }
 
 export interface AppConfig {
+  wizardSaveId?: string;
   /** Read the local Windows source from a shadow copy. */
   useVss?: boolean;
   autoStart?: boolean;
@@ -219,20 +220,21 @@ export const MOUNT_NETWORK_MODE_KEYS: readonly string[] = [
 ];
 export const MOUNT_VOLUME_NAME_KEYS: readonly string[] = ['volname', 'VolName', 'VolumeName'];
 
-export const APP_CONFIG_DEFAULTS: Readonly<Required<AppConfig>> = Object.freeze({
-  useVss: false,
-  autoStart: false,
-  autoStartDelay: 0,
-  cronEnabled: false,
-  cronExpression: null,
-  watchEnabled: false,
-  watchDelay: 5,
-  watchChangedOnly: false,
-  vfsProfile: DEFAULT_PROFILE_NAME,
-  filterProfile: DEFAULT_PROFILE_NAME,
-  backendProfile: DEFAULT_PROFILE_NAME,
-  runtimeRemoteProfile: DEFAULT_PROFILE_NAME,
-});
+export const APP_CONFIG_DEFAULTS: Readonly<Required<Omit<AppConfig, 'wizardSaveId'>>> =
+  Object.freeze({
+    useVss: false,
+    autoStart: false,
+    autoStartDelay: 0,
+    cronEnabled: false,
+    cronExpression: null,
+    watchEnabled: false,
+    watchDelay: 5,
+    watchChangedOnly: false,
+    vfsProfile: DEFAULT_PROFILE_NAME,
+    filterProfile: DEFAULT_PROFILE_NAME,
+    backendProfile: DEFAULT_PROFILE_NAME,
+    runtimeRemoteProfile: DEFAULT_PROFILE_NAME,
+  });
 
 export interface ProfileConfig {
   app?: AppConfig;
@@ -305,6 +307,12 @@ export const BISYNC_RESYNC_MODES = [
   'smaller',
 ] as const;
 export type BisyncResyncMode = (typeof BISYNC_RESYNC_MODES)[number];
+
+export const BISYNC_TARGET_CHANGED = 'backendErrors.operations.bisyncTargetChanged';
+
+export function isBisyncTargetChanged(error: unknown): boolean {
+  return (error instanceof Error ? error.message : error) === BISYNC_TARGET_CHANGED;
+}
 
 export interface BisyncResyncOptions {
   backendName: string;

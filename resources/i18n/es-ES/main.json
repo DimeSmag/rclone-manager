@@ -3290,6 +3290,7 @@
         "title": "Mira primero lo que pasará",
         "description": "Una prueba compara ambos lados y lista cada archivo que copiaría, reemplazaría o borraría. No se cambia ningún archivo.",
         "bisyncMissingLocal": "La carpeta local todavía no existe, así que no se puede iniciar una prueba sin crearla. Aun así puedes configurarlo: la carpeta se creará al iniciar.",
+        "bisyncLocalUnavailable": "La prueba requiere una carpeta local que ya exista. Comprueba la ruta y los permisos de la carpeta.",
         "run": "Mostrar qué cambiará",
         "running": "Comparando archivos…",
         "checked": {

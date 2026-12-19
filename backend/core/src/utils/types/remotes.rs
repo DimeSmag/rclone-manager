@@ -116,6 +116,8 @@ impl ServeInstance {
 #[serde(rename_all = "camelCase")]
 pub struct OperationExecutionResult {
     pub execute_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_snapshot_id: Option<String>,
     pub origin: Origin,
     pub operation_type: OperationType,
     pub remote_name: String,
@@ -167,8 +169,12 @@ pub struct ProfileParams {
     pub no_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoped_targets: Option<Vec<(String, String)>>,
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     pub execute_id: Option<String>,
+    #[serde(rename = "executeId", skip_serializing)]
+    pub wizard_execute_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub profile_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +477,7 @@ pub mod helper_config_keys {
 
 /// Keys that belong in the `app` partition (vs `rclone`).
 pub const APP_PARTITION_KEYS: &[&str] = &[
+    "wizardSaveId",
     "useVss",
     "autoStart",
     "autoStartDelay",

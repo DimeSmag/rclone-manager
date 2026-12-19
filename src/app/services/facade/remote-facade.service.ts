@@ -43,6 +43,7 @@ import {
   ActionState,
   RemoteAction,
   Origin,
+  isBisyncTargetChanged,
   RemoteConfig,
   PrimaryActionType,
   BisyncResyncOptions,
@@ -601,7 +602,11 @@ export class RemoteFacadeService {
             resync
           );
         } catch (error) {
-          if (resync) await this.refreshAll();
+          if (resync && isBisyncTargetChanged(error)) {
+            await Promise.allSettled([this.backendService.loadBackends(), this.refreshAll()]);
+          } else if (resync) {
+            await this.refreshAll();
+          }
           throw error;
         }
       },

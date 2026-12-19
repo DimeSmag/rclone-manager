@@ -210,7 +210,9 @@
                   {{
                     (state.previewLocalStatus() === 'missing'
                       ? 'modals.wizard.preview.bisyncMissingLocal'
-                      : 'modals.wizard.preview.description'
+                      : state.previewLocalStatus() === 'unavailable'
+                        ? 'modals.wizard.preview.bisyncLocalUnavailable'
+                        : 'modals.wizard.preview.description'
                     ) | translate
                   }}
                 </p>
@@ -221,6 +223,7 @@
               type="button"
               [disabled]="
                 state.previewBlocksStart() ||
+                state.destinationPending() ||
                 state.reviewTargetChanged() ||
                 state.previewLocalStatus() !== 'ready'
               "
@@ -365,7 +368,11 @@
               <button
                 matButton
                 type="button"
-                [disabled]="state.previewBlocksStart() || state.reviewTargetChanged()"
+                [disabled]="
+                  state.previewBlocksStart() ||
+                  state.destinationPending() ||
+                  state.reviewTargetChanged()
+                "
                 (click)="state.runPreview()"
               >
                 <mat-icon svgIcon="refresh"></mat-icon>
@@ -382,7 +389,7 @@
                 bannerAction
                 matButton="outlined"
                 type="button"
-                [disabled]="state.reviewTargetChanged()"
+                [disabled]="state.destinationPending() || state.reviewTargetChanged()"
                 (click)="state.runPreview()"
               >
                 <mat-icon svgIcon="refresh"></mat-icon>

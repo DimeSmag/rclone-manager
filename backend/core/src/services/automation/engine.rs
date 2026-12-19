@@ -538,6 +538,8 @@ async fn run_profile(
             source: Some(Origin::Automation),
             no_cache: None,
             scoped_targets: None,
+            wizard_execute_id: None,
+            profile_snapshot_id: None,
             execute_id: None,
         };
         if transfer_type == OperationType::Mount {
@@ -575,6 +577,8 @@ async fn run_profile(
         no_cache: None,
         scoped_targets,
         execute_id: Some(execution_id.to_owned()),
+        wizard_execute_id: None,
+        profile_snapshot_id: None,
     };
 
     let settings = app.state::<AppSettingsManager>();

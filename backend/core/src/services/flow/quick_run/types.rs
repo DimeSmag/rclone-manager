@@ -159,12 +159,15 @@ pub struct QuickRunInput {
 pub struct QuickRunPreview {
     pub backend_name: String,
     pub execute_id: String,
+    #[serde(default)]
+    pub profile: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveQuickRunPreview {
     pub(crate) record: QuickRun,
     pub(crate) backend: crate::rclone::backend::types::Backend,
+    pub(crate) profile: bool,
     pub(crate) start_submitted: bool,
     pub(crate) job_id: Option<u64>,
     pub(crate) created_at: Instant,
@@ -177,10 +180,20 @@ pub(crate) struct RecoveredQuickRunPreview {
 }
 
 /// Temporary runs and recovery confirmations for one backend, keyed by execution ID.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct QuickRunPreviews {
     pub(crate) active: HashMap<String, ActiveQuickRunPreview>,
     pub(crate) recovered: HashMap<String, RecoveredQuickRunPreview>,
+    pub(crate) profile_snapshots: HashMap<String, BisyncProfilePreview>,
+}
+
+pub(crate) struct BisyncProfilePreview {
+    pub(crate) completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) backend_revision: String,
+    pub(crate) remote_name: String,
+    pub(crate) execute_id: String,
+    pub(crate) job_id: u64,
+    pub(crate) payload: Value,
 }
 
 const CONFIRMED_STOP_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
