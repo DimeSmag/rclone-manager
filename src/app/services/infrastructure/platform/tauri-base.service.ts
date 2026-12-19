@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { getCurrentWindow, Window } from '@tauri-apps/api/window';
 import { ApiClientService, isServerMode } from './api-client.service';
@@ -21,6 +22,21 @@ export class TauriBaseService {
 
   protected invokeCommand<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     return this.apiClient.invoke<T>(command, args);
+  }
+
+  protected commandRejection(error: unknown): string | undefined {
+    const response = error instanceof Error ? error.cause : undefined;
+    const rejection = this.isTauri
+      ? error
+      : response instanceof HttpErrorResponse && response.error?.success === false
+        ? response.error.error
+        : undefined;
+    return typeof rejection === 'string' ? rejection : undefined;
+  }
+
+  protected isUnconfirmedStart(error: unknown): boolean {
+    const rejection = this.commandRejection(error);
+    return rejection === undefined || rejection === 'backendErrors.job.startUnconfirmed';
   }
 
   protected async invokeWithNotification<T>(

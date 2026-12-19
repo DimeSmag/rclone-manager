@@ -47,6 +47,7 @@ export const OPERATION_PATH_MAPPINGS: Partial<Record<SharedProfileType, PathMapp
 const CONFIG_METADATA_KEYS: ReadonlySet<string> = new Set([
   ...RCLONE_PATH_KEYS,
   ...Object.keys(APP_CONFIG_DEFAULTS),
+  'wizardSaveId',
   'app',
   'rclone',
   'showOnTray', // Profile metadata, not an rclone option.
@@ -431,6 +432,8 @@ export function retargetProfilesRemote<T extends Record<string, unknown>>(
         if (sectionName === 'runtimeRemote' || sectionName === 'runtimeRemoteConfigs') {
           retargetRemoteKey(config, oldRemote, newRemote);
         } else {
+          const app = getAppCfg(config);
+          if (app) delete app.wizardSaveId;
           retargetProfilePaths(config, oldRemote, newRemote);
           const rclone = getRcloneCfg(config);
           if (rclone) retargetProfilePaths(rclone, oldRemote, newRemote);

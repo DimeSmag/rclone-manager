@@ -91,8 +91,16 @@ pub async fn stop_automation(app: AppHandle, automation_id: String) -> Result<()
                 .current_job_id
                 .as_deref()
                 .and_then(|id| id.parse().ok());
-            crate::services::flow::quick_run::commands::stop_quick_run(app, automation.id, job_id)
-                .await
+            crate::services::flow::quick_run::commands::stop_quick_run(
+                app,
+                automation.id,
+                job_id,
+                Some(automation.backend_name),
+                None,
+                None,
+                None,
+            )
+            .await
         }
         _ => {
             let job_type = automation

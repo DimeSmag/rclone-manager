@@ -2190,7 +2190,6 @@
       "dryRun": "Skúšobný beh",
       "dryRunActive": "Skúšobný beh je aktívny – nevykonajú sa žiadne zmeny",
       "resync": "Resync",
-      "resyncActive": "Resync je aktívny – prebieha úplná opätovná synchronizácia",
       "remoteSettings": "Nastavenia vzdialených úložísk",
       "indexSettings": "Nastavenia výpisov priečinkov",
       "index": "Výpisy priečinkov",
@@ -3047,6 +3046,8 @@
       "remoteLabel": "Ktorý cloud?",
       "recommended": "Odporúčané",
       "applyFailed": "Nepodarilo sa to nastaviť. Skontrolujte priečinky a skúste to znova.",
+      "saveUnconfirmed": "Uloženie týchto nastavení sa nepodarilo potvrdiť. Pred ich zmenou to skúste znova.",
+      "saveRecoveryUnavailable": "Pripojenie k serveru sa zmenilo, preto sa uloženie nepodarilo potvrdiť. Zatvorte sprievodcu a skontrolujte, či konfigurácia už existuje.",
       "hello": {
         "created": "{{remote}} je pripravené! Čo s ním chcete robiť?",
         "default": "Čo chcete robiť so svojím cloudom?",
@@ -3131,7 +3132,7 @@
         },
         "where": {
           "stream": "Tento priečinok je ako dvere: súbory zostávajú v cloude, zobrazia sa tu a stiahnu sa, keď ich otvoríte. Vyberte prázdny priečinok. Všetko, čo do neho vložíte, sa uloží aj do cloudu.",
-          "twoWay": "Môžete vybrať priečinok, ktorý už používate. Pri prvom spustení sa porovná s cloudom a obe strany sa spoja, nič sa nevymaže. Potom sa zmena na jednej strane, vrátane vymazania súboru, prejaví aj na druhej.",
+          "twoWay": "Môžete vybrať priečinok, ktorý už používate. Pri prvom spustení sa zoznamy súborov vytvoria jednorazovým spustením Resync. Ďalšie spustenia prenášajú zmeny vrátane vymazaní oboma smermi.",
           "mirror": "Priečinok v cloude sa stane presnou kópiou vášho priečinka. Súbory, ktoré v ňom sú a vo vašom priečinku nie, sa vymažú. Najbezpečnejšie je vybrať nový alebo prázdny priečinok v cloude.",
           "streamWindows": "Cloud sa v Prieskumníkovi zobrazí ako jednotka, podobne ako USB kľúč. Vaše súbory ostanú v cloude a stiahnu sa, keď ich otvoríte. Namiesto jednotky môžete vybrať aj priečinok. Všetko, čo do nej vložíte, sa uloží aj do cloudu."
         }
@@ -3232,7 +3233,7 @@
         "heading": "Toto sa stane",
         "advanced": "Otvoriť v úplnom editore",
         "start": "Nastaviť a spustiť",
-        "firstRun": "Prvé spustenie porovná obe strany a spojí ich. Môže to chvíľu trvať a nič sa nevymaže.",
+        "firstRun": "Pri prvom spustení sa zoznamy súborov vytvoria jednorazovým spustením Resync. Lokálny priečinok je cesta 1 a cloud je cesta 2.",
         "startOnLogin": "Spúšťať aj túto aplikáciu pri štarte počítača",
         "mountPlugin": {
           "title": "Ešte niečo je potrebné",
@@ -3297,7 +3298,7 @@
         "downloadLocalChange": "V cloude sa nikdy nič nezmení.",
         "twoWayChange": "Zmena na ktorejkoľvek strane sa skopíruje na druhú.",
         "twoWayDelete": "Súbor vymazaný na jednej strane sa vymaže aj na druhej.",
-        "twoWayConflict": "Ak sa súbor zmení na oboch stranách, zachovajú sa obe verzie.",
+        "twoWayConflict": "Po nastavení bežná obojsmerná synchronizácia podľa predvolených pravidiel zachová obe verzie súboru, ak sa zmenil na oboch stranách.",
         "migrateCopy": "Každý súbor sa skopíruje do nového cloudu.",
         "migrateKeep": "Starý cloud zostane, ako je.",
         "migrateMove": "Súbory sa po skopírovaní odstránia zo starého cloudu.",
@@ -3321,6 +3322,8 @@
       "preview": {
         "title": "Najprv si pozrite, čo sa stane",
         "description": "Skúšobné spustenie porovná obe strany a vypíše každý súbor, ktorý by skopírovalo, nahradilo alebo vymazalo. Žiadny súbor sa nezmení.",
+        "bisyncMissingLocal": "Lokálny priečinok ešte neexistuje, takže skúšobné spustenie nemožno vykonať bez jeho vytvorenia. Aj tak to môžete nastaviť – priečinok sa vytvorí pri spustení.",
+        "bisyncLocalUnavailable": "Skúšobné spustenie vyžaduje existujúci lokálny priečinok. Skontrolujte cestu k priečinku a prístupové práva.",
         "run": "Ukázať, čo sa zmení",
         "running": "Porovnávame súbory…",
         "checked": {
@@ -3381,8 +3384,8 @@
         "title": "Hotovo!",
         "stream": "Váš cloud je teraz v {{path}}.",
         "streamSaf": "Váš cloud je teraz v aplikácii Súbory.",
-        "twoWayReady": "Prvá synchronizácia je hotová. Odteraz zostanú obe strany rovnaké.",
-        "twoWayFailed": "Je to nastavené, ale prvá synchronizácia sa nedokončila.",
+        "twoWayReady": "Prvá synchronizácia sa dokončila. Ďalšie spustenia použijú bežnú obojsmernú synchronizáciu.",
+        "twoWayFailed": "Nastavenie sa uložilo. Ak výsledok nie je známy, skontrolujte stav úlohy. Ak treba znova vytvoriť zoznamy súborov, v uloženom nastavení zvoľte „Resync“.",
         "started": "Spustilo sa. Priebeh môžete sledovať v aplikácii.",
         "checkStarted": "Kontrola sa spustila. Keď skončí, uvidíte, ktoré súbory sa líšia.",
         "findIt": "Neskôr to nájdete v časti Flow › Rýchle spustenia pod názvom „{{name}}“.",
@@ -3467,6 +3470,26 @@
         "title": "Odstrániť toto nastavenie?",
         "remove": "Odstrániť"
       }
+    },
+    "bisyncResync": {
+      "path1": "Cesta 1",
+      "path2": "Cesta 2",
+      "dryRun": "Skúšobný beh. Súbory sa nezmenia.",
+      "liveRun": "Ostré spustenie. Súbory sa môžu zmeniť.",
+      "mode": "Verzia, ktorá sa má zachovať",
+      "warning": "Resync môže prepísať existujúce verzie súborov a obchádza bežné riešenie konfliktov pri obojsmernej synchronizácii.",
+      "help": "Výber platí iba pre toto spustenie. Ak rclone v zvolenom režime nemôže porovnať časy zmien alebo veľkosti, uprednostní cestu 1.",
+      "modes": {
+        "path1": "Cesta 1",
+        "path2": "Cesta 2",
+        "newer": "Novšia verzia",
+        "older": "Staršia verzia",
+        "larger": "Väčší súbor",
+        "smaller": "Menší súbor"
+      },
+      "previewCancelling": "Zastavuje sa skúšobný beh…",
+      "previewCancelFailed": "Nepodarilo sa potvrdiť zastavenie skúšobného behu. Skontrolujte stav úlohy.",
+      "previewCleanupFailed": "Dočasný skúšobný beh sa nepodarilo odstrániť. Zopakujte odstránenie v sprievodcovi."
     }
   },
   "nautilus": {
@@ -4238,9 +4261,10 @@
       "sourceOverlapsDestination": "Zdroj {{source}} a cieľ {{destination}} sa prekrývajú: jeden je vnútri druhého. Vyberte cieľ, ktorý sa neprekrýva so žiadnym zdrojom.",
       "overlappingRemotes": "Zdroj a cieľ sa prekrývajú: jeden je vnútri druhého. Vyberte cieľ mimo zdroja alebo ho vylúčte pravidlom filtra.",
       "backupDirOverlaps": "„Priečinok záloh“ nesmie byť vnútri zdroja ani cieľa a nesmie ich ani obsahovať.",
-      "bisyncAborted": "Bisync sa zastavil po chybe a ďalšie spustenia sa zvyčajne zastavia rovnako. Ak chcete pokračovať, spustite ho raz so zapnutou voľbou „Resync“. Ak sa majú ďalšie spustenia zotaviť samy, zapnite „Odolný režim“ a „Obnova“.",
+      "bisyncAborted": "Obojsmerná synchronizácia sa zastavila po chybe. Skontrolujte obe cesty. Ak treba znova vytvoriť zoznamy súborov, zvoľte „Resync“ na jedno spustenie.",
       "bisyncWorkdirUnavailable": "Predvolený pracovný priečinok pre Bisync nie je v systéme Android dostupný.",
-      "bisyncWorkdirCreateFailed": "V systéme Android sa nepodarilo vytvoriť predvolený pracovný priečinok pre Bisync."
+      "bisyncWorkdirCreateFailed": "V systéme Android sa nepodarilo vytvoriť predvolený pracovný priečinok pre Bisync.",
+      "bisyncTargetChanged": "Zmenilo sa pripojenie k serveru, cesty alebo nastavenie skúšobného behu. Skontrolujte aktuálne nastavenia a potvrďte spustenie znova."
     },
     "serve": {
       "remoteEmpty": "Názov vzdialeného úložiska nemôže byť prázdny",
@@ -4368,6 +4392,7 @@
       "profileNotRunning": "Pre profil '{{profile}}' na {{remote}} sa nenašla žiadna aktívna úloha typu {{jobType}}",
       "stopped": "Úloha bola zastavená",
       "failed": "Úloha zlyhala",
+      "startUnconfirmed": "Nepodarilo sa potvrdiť, či rclone spustil úlohu.",
       "lost": "Rclone už túto úlohu nepozná. Po dokončení jej platnosť vypršala alebo sa jadro reštartovalo, takže jej výsledok nie je k dispozícii.",
       "notRetryable": "Túto úlohu nemožno zopakovať: zopakovať sa dá len neúspešná alebo zastavená úloha spustená od otvorenia aplikácie."
     },

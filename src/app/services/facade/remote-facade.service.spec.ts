@@ -18,6 +18,7 @@ import { EventListenersService } from '../infrastructure/system/event-listeners.
 import { FileSystemService } from '../operations/file-system.service';
 import { NautilusService } from '../ui/nautilus.service';
 import { BackendService } from '../infrastructure/system/backend.service';
+import { BISYNC_TARGET_CHANGED } from '@app/types';
 import { UiStateService } from '../ui/state/ui-state.service';
 import { PathService } from '../infrastructure/platform/path.service';
 import { RcloneStatusService } from '../infrastructure/maintenance/rclone-status.service';
@@ -113,6 +114,7 @@ describe('RemoteFacadeService', () => {
             jobs: signal([]),
             jobsByRemote: signal({}),
             refreshJobs: vi.fn().mockResolvedValue([]),
+            startProfileBatch: vi.fn().mockResolvedValue(7),
             getActiveJobsForRemote: vi.fn().mockReturnValue([]),
             stopJobsByGroup: vi.fn().mockResolvedValue(undefined),
           },
@@ -171,6 +173,8 @@ describe('RemoteFacadeService', () => {
           provide: BackendService,
           useValue: {
             activeBackend: signal('local'),
+            activeConnectionRevision: signal('revision'),
+            loadBackends: vi.fn(),
           },
         },
         {
@@ -237,6 +241,49 @@ describe('RemoteFacadeService', () => {
     TestBed.tick();
     expect(service).toBeTruthy();
     expect(mockRemoteService.getAllRemoteConfigs).toHaveBeenCalled();
+  });
+
+  it('refreshes the connection and profile on rejection and waits for a new confirmation', async () => {
+    const start = vi.mocked(TestBed.inject(JobManagementService).startProfileBatch);
+    vi.spyOn(service, 'getRemoteSettings').mockReturnValue({
+      bisyncConfigs: { Daily: { app: {}, rclone: { path1: '/a', path2: 'drive:a' } } },
+    });
+    const refresh = vi.spyOn(service, 'refreshAll').mockResolvedValue();
+    const params = {
+      remoteName: 'drive',
+      profileName: 'Daily',
+      source: 'dashboard',
+      noCache: true,
+    };
+    await service.startJob('drive', 'bisync', 'Daily', 'dashboard', true);
+    expect(start).toHaveBeenLastCalledWith('Bisync', params);
+    const backend = TestBed.inject(BackendService);
+    const revision = signal('revision');
+    vi.spyOn(backend, 'activeConnectionRevision').mockImplementation(revision);
+    vi.mocked(backend.loadBackends).mockImplementation(async () => revision.set('new-revision'));
+    const resync = {
+      backendName: 'Local',
+      backendRevision: backend.activeConnectionRevision() ?? '',
+      path1: '/a',
+      path2: 'drive:a',
+      dryRun: false,
+    };
+    const error = new Error(BISYNC_TARGET_CHANGED);
+    start.mockRejectedValueOnce(error);
+    await expect(
+      service.startJob('drive', 'bisync', 'Daily', 'dashboard', true, resync)
+    ).rejects.toBe(error);
+    expect(start).toHaveBeenLastCalledWith('Bisync', { ...params, resync });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(backend.loadBackends).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledTimes(2);
+
+    const confirmed = { ...resync, backendRevision: backend.activeConnectionRevision() ?? '' };
+    await service.startJob('drive', 'bisync', 'Daily', 'dashboard', true, confirmed);
+    expect(start).toHaveBeenLastCalledWith('Bisync', {
+      ...params,
+      resync: { ...resync, backendRevision: 'new-revision' },
+    });
   });
 
   it('defers startup until vault status is known and unlocked', async () => {

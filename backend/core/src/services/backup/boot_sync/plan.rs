@@ -44,6 +44,7 @@ impl SyncPlan {
             return Err(PlanError::Unsupported);
         }
         let transfer = GenericTransferParams {
+            resync: None,
             source: source.clone(),
             dest: profile.dest,
             rclone_config: profile.rclone_config,

@@ -7,7 +7,9 @@ import {
   QuickRunInput,
   PrimaryActionType,
   OperationExecutionResult,
+  BisyncResyncOptions,
   JOB_STATUS,
+  isBisyncTargetChanged,
   quickRunIdOf,
 } from '@app/types';
 import { JobManagementService } from '../operations/job-management.service';
@@ -15,8 +17,19 @@ import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
 import { ModalService } from '../ui/modal.service';
 import { EventListenersService } from '../infrastructure/system/event-listeners.service';
+import { BackendService } from '../infrastructure/system/backend.service';
 import { CoalescedTask } from 'src/app/shared/utils/coalesced-task.util';
 import { findUniqueName } from '../remote/utils/unique-name.util';
+
+export interface QuickRunSaveResult extends QuickRun {
+  automationError?: string;
+}
+
+export interface QuickRunPreview {
+  backendName: string;
+  executeId: string;
+  profile?: boolean;
+}
 
 /**
  * Front-end store for the Flow workspace's "Quick Run" feature.
@@ -28,6 +41,7 @@ export class QuickRunService extends TauriBaseService {
   private readonly serveService = inject(ServeManagementService);
   private readonly modalService = inject(ModalService);
   private readonly eventListeners = inject(EventListenersService);
+  private readonly backend = inject(BackendService);
   private readonly destroyRef = inject(DestroyRef);
 
   private readonly _quickRuns = signal<QuickRun[]>([]);
@@ -167,21 +181,42 @@ export class QuickRunService extends TauriBaseService {
    * Persist a new quick run (or update an existing one if `id` is set).
    * On success the in-memory store is updated and the editor closes.
    */
-  async save(input: QuickRunInput): Promise<QuickRun | null> {
+  async save(
+    input: QuickRunInput,
+    backendName?: string,
+    reportAutomationError = false,
+    preview?: QuickRunPreview,
+    backendRevision?: string,
+    wizardSaveId?: string
+  ): Promise<QuickRunSaveResult | null> {
     this._isSaving.set(true);
     try {
-      const saved = input.id
+      const saved: QuickRunSaveResult = input.id
         ? await this.invokeWithNotification<QuickRun>('update_quick_run', {
             quickRun: { ...input, id: input.id },
           })
-        : await this.invokeWithNotification<QuickRun>('create_quick_run', { quickRun: input });
+        : await this.invokeWithNotification<QuickRunSaveResult>('create_quick_run', {
+            quickRun: input,
+            ...(backendName !== undefined ? { backendName } : {}),
+            ...(reportAutomationError ? { reportAutomationError } : {}),
+            ...(preview ? { preview } : {}),
+            ...(backendRevision !== undefined ? { backendRevision } : {}),
+            ...(wizardSaveId ? { wizardSaveId } : {}),
+          });
 
       if (!saved) return null;
 
-      this.mergeIntoStore(saved);
+      const { automationError, ...record } = saved;
+      if (automationError) this.notificationService.showError(automationError);
+      if (!preview) this.mergeIntoStore(record);
       return saved;
     } catch (err) {
       console.error('[QuickRunService] save failed:', err);
+      if ((wizardSaveId || preview) && isBisyncTargetChanged(err)) {
+        await this.refreshResyncTarget();
+        throw err;
+      }
+      if ((wizardSaveId || preview) && this.commandRejection(err) === undefined) throw err;
       return null;
     } finally {
       this._isSaving.set(false);
@@ -189,13 +224,28 @@ export class QuickRunService extends TauriBaseService {
   }
 
   /** Delete a quick run by id. */
-  async remove(id: string): Promise<void> {
+  async remove(
+    id: string,
+    backendName?: string,
+    preview?: QuickRunPreview,
+    backendRevision?: string
+  ): Promise<boolean> {
     try {
-      await this.invokeWithNotification('delete_quick_run', { quickRunId: id });
-      this._quickRuns.update(list => list.filter(qr => qr.id !== id));
-      if (this._selectedId() === id) this._selectedId.set(null);
+      const automationError = await this.invokeWithNotification<string | null>('delete_quick_run', {
+        quickRunId: id,
+        ...(backendName !== undefined ? { backendName } : {}),
+        ...(preview ? { preview } : {}),
+        ...(backendRevision !== undefined ? { backendRevision } : {}),
+      });
+      if (automationError) this.notificationService.showError(automationError);
+      if (!preview) {
+        this._quickRuns.update(list => list.filter(qr => qr.id !== id));
+        if (this._selectedId() === id) this._selectedId.set(null);
+      }
+      return true;
     } catch (err) {
       console.error('[QuickRunService] delete_quick_run failed:', err);
+      return false;
     }
   }
 
@@ -239,52 +289,124 @@ export class QuickRunService extends TauriBaseService {
 
   /**
    * Start a quick run. Returns the execution result descriptor on success. The button stays
-   * busy until the job, mount and serve stores have caught up, so it never flashes "idle".
+   * busy until the job, mount and serve stores have caught up. Preview callers get the job
+   * ID as soon as the start is confirmed so they can cancel it while the cache refreshes.
+   * A missing preview start response is thrown so the wizard can recover the job.
    */
-  async start(id: string): Promise<OperationExecutionResult | null> {
+  async start(
+    id: string,
+    resync?: BisyncResyncOptions,
+    preview?: QuickRunPreview,
+    executeId?: string
+  ): Promise<OperationExecutionResult | null> {
     const qr = this._quickRuns().find(q => q.id === id);
-    if (!qr) return null;
+    if (!qr && !preview) return null;
 
     return await this.executeAction(id, 'start', async () => {
       try {
-        const result = await this.invokeWithNotification<OperationExecutionResult>(
-          'start_quick_run',
-          { quickRunId: id },
-          {
-            successKey: 'flow.quickRun.success.started',
-            successParams: { name: qr.name },
-            errorKey: 'flow.quickRun.errors.failedStart',
-            errorParams: { name: qr.name },
-          }
-        );
-        await this.refreshOperationStates();
+        const args = {
+          quickRunId: id,
+          ...(resync ? { resync } : {}),
+          ...(preview ? { preview } : {}),
+          ...(executeId ? { executeId } : {}),
+        };
+        const result =
+          qr && !preview
+            ? await this.invokeWithNotification<OperationExecutionResult>('start_quick_run', args, {
+                successKey: 'flow.quickRun.success.started',
+                successParams: { name: qr.name },
+                errorKey: 'flow.quickRun.errors.failedStart',
+                errorParams: { name: qr.name },
+              })
+            : await this.invokeCommand<OperationExecutionResult>('start_quick_run', args);
+        if (preview) this.refreshPreviewJobs();
+        else await this.refreshOperationStates();
         return result;
       } catch (err) {
         console.error('[QuickRunService] start_quick_run failed:', err);
+        if (resync && isBisyncTargetChanged(err)) {
+          await this.refreshResyncTarget();
+          if (preview) throw err;
+          return null;
+        }
+        if (resync && !preview) await this.refresh();
+        if ((preview || executeId) && this.isUnconfirmedStart(err)) throw err;
         return null;
       }
     });
   }
 
-  /** Stop a running quick run. */
-  async stop(id: string): Promise<void> {
+  async refreshResyncTarget(): Promise<void> {
+    await Promise.allSettled([this.backend.loadBackends(), this.refresh()]);
+  }
+
+  /** Stop a Quick Run, or confirm that an identified preview execution has stopped. */
+  async stop(
+    id: string,
+    target: { backendName: string; jobId: number; executeId: string; waitForCompletion?: boolean }
+  ): Promise<boolean>;
+  async stop(
+    id: string,
+    target?: { backendName: string; backendRevision?: string; throwOnError?: boolean }
+  ): Promise<void>;
+  async stop(
+    id: string,
+    target?: {
+      backendName: string;
+      backendRevision?: string;
+      jobId?: number;
+      executeId?: string;
+      waitForCompletion?: boolean;
+      throwOnError?: boolean;
+    }
+  ): Promise<boolean | void> {
+    const { throwOnError, ...scope } = target ?? {};
+    const args = { quickRunId: id, ...scope };
+    const exact = target?.jobId !== undefined;
     const qr = this._quickRuns().find(q => q.id === id);
-    await this.executeAction(id, 'stop', async () => {
+    return this.executeAction(id, 'stop', async () => {
       try {
-        await this.invokeWithNotification(
-          'stop_quick_run',
-          { quickRunId: id },
-          {
+        if (!exact) {
+          await this.invokeWithNotification('stop_quick_run', args, {
             errorKey: 'flow.quickRun.errors.failedStop',
             errorParams: { name: qr?.name ?? id },
-          }
-        );
+          });
+          return;
+        }
+        await this.invokeCommand('stop_quick_run', args);
+        return true;
       } catch (err) {
         console.error('[QuickRunService] stop_quick_run failed:', err);
+        if (throwOnError) throw err;
+        return exact ? false : undefined;
       } finally {
-        await this.refreshOperationStates();
+        if (target?.waitForCompletion) this.refreshPreviewJobs();
+        else await this.refreshOperationStates();
       }
     });
+  }
+
+  /** Confirms that the preview is gone from rclone and removes its temporary record. */
+  async recoverPreview(id: string, preview: QuickRunPreview): Promise<boolean> {
+    try {
+      const automationError = await this.invokeCommand<string | null>('recover_quick_run_preview', {
+        quickRunId: id,
+        preview,
+      });
+      if (automationError) this.notificationService.showError(automationError);
+      void this.refresh();
+      this.refreshPreviewJobs();
+      return true;
+    } catch (error) {
+      console.error('[QuickRunService] recover_quick_run_preview failed:', error);
+      return false;
+    }
+  }
+
+  private refreshPreviewJobs(): void {
+    void this.jobService
+      .refreshJobs()
+      .catch(error => console.error('[QuickRunService] Could not refresh preview jobs:', error));
   }
 
   private async refreshOperationStates(): Promise<void> {

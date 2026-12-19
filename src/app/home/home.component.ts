@@ -29,6 +29,7 @@ import { TranslatePipe } from '@ngx-translate/core';
 import {
   OperationTab,
   PrimaryActionType,
+  BisyncResyncOptions,
   JobActionType,
   Remote,
   RemoteSettings,
@@ -197,10 +198,18 @@ export class HomeComponent {
   async startJob(
     operationType: PrimaryActionType,
     remoteName: string,
-    profileName: string
+    profileName: string,
+    resync?: BisyncResyncOptions
   ): Promise<void> {
     try {
-      await this.remoteFacadeService.startJob(remoteName, operationType, profileName, 'dashboard');
+      await this.remoteFacadeService.startJob(
+        remoteName,
+        operationType,
+        profileName,
+        'dashboard',
+        undefined,
+        resync
+      );
     } catch (error) {
       console.error('Start job failed:', error);
     }

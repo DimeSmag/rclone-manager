@@ -1119,10 +1119,6 @@
     "title": "Deletar Diretórios de Origem Vazias",
     "help": "Excluir diretórios vazios após mover."
   },
-  "resync": {
-    "title": "Ressincronizar",
-    "help": "Executa a ressincronização."
-  },
   "force": {
     "title": "Forçar",
     "help": "Ignorar a verificação de segurança --max-delete e executar a sincronização."
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Modo de Resincronização",
-    "help": "Durante o resync, prefira a versão que é: path1, path2, newer, older, larger, smaller. (padrão: path1 se --resync, caso contrário nenhum para nenhuma re-sincronização.)"
+    "help": "Versão preferida ao escolher “Ressincronizar”. As sincronizações bidirecionais normais ignoram essa preferência. Sem preferência, o caminho 1 tem prioridade."
   },
   "compare": {
     "title": "Comparar",

@@ -278,8 +278,12 @@ pub async fn stop_serve(
     app: AppHandle,
     server_id: String,
     remote_name: String,
+    backend_name: Option<String>,
 ) -> Result<String, String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     stop_serve_on_backend(app, backend, server_id, remote_name).await
 }
 
@@ -443,6 +447,12 @@ pub async fn start_serve_profile(
     app: AppHandle,
     params: ProfileParams,
 ) -> Result<ServeStartResponse, String> {
+    if params.wizard_execute_id.is_some() || params.profile_snapshot_id.is_some() {
+        return Err(super::sync::invalid_option("executeId"));
+    }
+    if params.resync.is_some() {
+        return Err(super::sync::invalid_option("resync"));
+    }
     let resolved = crate::rclone::commands::common::resolve_profile_settings(
         &app,
         &params.remote_name,

@@ -11,21 +11,33 @@ use log::info;
 pub async fn list_user_templates(
     app: AppHandle,
 ) -> Result<HashMap<String, serde_json::Value>, String> {
-    with_sub_settings(
+    let mut templates = with_sub_settings(
         &app,
         SUB_TEMPLATES,
         "backendErrors.settings.loadFailed",
         |templates| templates.get_all_values(),
     )
-    .await
+    .await?;
+    templates.values_mut().for_each(normalize_template);
+    Ok(templates)
+}
+
+fn normalize_template(template: &mut serde_json::Value) {
+    if let Some(bisync) = template
+        .get_mut("values")
+        .and_then(|values| values.get_mut("bisync"))
+    {
+        crate::utils::json_helpers::normalize_bisync_config(bisync);
+    }
 }
 
 /// Create or replace a template; `set` is an upsert, so saving and updating are one operation.
 async fn store_template(
     app: &AppHandle,
     id: &str,
-    template: serde_json::Value,
+    mut template: serde_json::Value,
 ) -> Result<(), String> {
+    normalize_template(&mut template);
     let id = id.to_owned();
     with_sub_settings(
         app,
@@ -70,4 +82,42 @@ pub async fn delete_user_template(app: AppHandle, id: String) -> Result<(), Stri
     .await?;
     info!("User template {id} deleted via rcman.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn templates_clean_bisync_on_read_and_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager: AppSettingsManager = rcman::SettingsManager::builder("template-test", "1.0.0")
+            .with_config_dir(directory.path())
+            .with_schema::<AppSettings>()
+            .with_sub_settings(rcman::SubSettingsConfig::singlefile(SUB_TEMPLATES))
+            .build()
+            .unwrap();
+        let original = json!({"name": "Daily", "values": {
+            "bisync": {"--RESYNC": null, "_config": {"resync_mode": " PATH2 ", "Transfers": 3}},
+            "backend": {"resync": false}
+        }});
+        let store = manager.sub_settings(SUB_TEMPLATES).unwrap();
+        store.set("id", &original).unwrap();
+        let app = AppHandle::default();
+        app.manage(manager);
+
+        let expected = json!({"name": "Daily", "values": {
+            "bisync": {"resyncMode": "path2", "_config": {"Transfers": 3}},
+            "backend": {"resync": false}
+        }});
+        assert_eq!(
+            list_user_templates(app.clone()).await.unwrap()["id"],
+            expected
+        );
+        assert_eq!(store.get_value("id").unwrap(), original);
+        store_template(&app, "id", original).await.unwrap();
+        assert_eq!(store.get_value("id").unwrap(), expected);
+    }
 }

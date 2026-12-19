@@ -82,7 +82,9 @@
         @switch (currentTab()) {
           @case ('general') {
             <app-general-overview
-              (startJob)="startJob($event.type, $event.remoteName, $event.profileName)"
+              (startJob)="
+                startJob($event.type, $event.remoteName, $event.profileName, $event.resync)
+              "
               (stopJob)="
                 stopJob($event.type, $event.remoteName, $event.serveId, $event.profileName)
               "
@@ -127,7 +129,9 @@
         @switch (currentTab()) {
           @case ('general') {
             <app-general-detail
-              (startJob)="startJob($event.type, $event.remoteName, $event.profileName)"
+              (startJob)="
+                startJob($event.type, $event.remoteName, $event.profileName, $event.resync)
+              "
               (stopJob)="stopJob($event.type, $event.remoteName, undefined, $event.profileName)"
               (openRemoteConfigModal)="openRemoteConfigModal($event.editTarget)"
               (deleteJob)="deleteJob($event)"
@@ -158,7 +162,9 @@
                   $event.operationType
                 )
               "
-              (startJob)="startJob($event.type, $event.remoteName, $event.profileName)"
+              (startJob)="
+                startJob($event.type, $event.remoteName, $event.profileName, $event.resync)
+              "
               (stopJob)="
                 stopJob($event.type, $event.remoteName, $event.serveId, $event.profileName)
               "

@@ -1119,10 +1119,6 @@
     "title": "Supprimer les répertoires source vides",
     "help": "Supprimer les répertoires source vides après déplacement."
   },
-  "resync": {
-    "title": "Resynchronisation",
-    "help": "Effectuer la resynchronisation."
-  },
   "force": {
     "title": "Forcer",
     "help": "Contourner la vérification de sécurité --max-delete et exécuter la synchronisation"
@@ -1257,7 +1253,7 @@
   },
   "resync_mode": {
     "title": "Mode de Resynchronisation",
-    "help": "Pendant la resynchronisation, préférer la version qui est : path1, path2, plus récente, plus ancienne, plus grande, plus petite (par défaut : path1 si --resync, sinon none pour pas de resynchronisation)"
+    "help": "Version à privilégier lorsque vous choisissez « Resynchroniser ». Les synchronisations bidirectionnelles ordinaires ignorent cette préférence. Par défaut, le chemin 1 est prioritaire."
   },
   "compare": {
     "title": "Comparer",

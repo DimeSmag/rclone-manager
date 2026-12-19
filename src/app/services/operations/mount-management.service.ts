@@ -92,10 +92,10 @@ export class MountManagementService extends TauriBaseService {
     );
   }
 
-  async unmountRemote(mountPoint: string, remoteName: string): Promise<void> {
+  async unmountRemote(mountPoint: string, remoteName: string, backendName?: string): Promise<void> {
     await this.invokeWithNotification(
       'unmount_remote',
-      { mountPoint, remoteName },
+      { mountPoint, remoteName, ...(backendName !== undefined ? { backendName } : {}) },
       {
         successKey: 'mount.successUnmount',
         successParams: { remote: remoteName },

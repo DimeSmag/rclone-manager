@@ -187,6 +187,8 @@ test('actual static flags with nested examples and apostrophes are extracted', (
   ]) {
     assert.ok(flags[key], key);
   }
+  assert.equal(flags.resync, undefined);
+  assert.match(flags.resync_mode.help, /one-time Resync/);
   assert.ok(flags.one_way.help.includes("don't"));
   assert.ok(flags.conflict_suffix.help.endsWith("(default: 'conflict')"));
   assert.ok(Object.keys(flags).every(key => key === normalizeFlagName(key)));

@@ -315,8 +315,12 @@ pub async fn unmount_remote(
     app: AppHandle,
     mount_point: String,
     remote_name: String,
+    backend_name: Option<String>,
 ) -> Result<String, String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     unmount_remote_on_backend(app, backend, mount_point, remote_name).await
 }
 
@@ -605,6 +609,12 @@ pub async fn unmount_all_remotes(
 /// Mount a remote using a named profile
 /// Resolves all options (mount, vfs, filter, backend) from cached settings
 pub async fn mount_remote_profile(app: AppHandle, params: ProfileParams) -> Result<(), String> {
+    if params.wizard_execute_id.is_some() || params.profile_snapshot_id.is_some() {
+        return Err(super::sync::invalid_option("executeId"));
+    }
+    if params.resync.is_some() {
+        return Err(super::sync::invalid_option("resync"));
+    }
     let resolved = match crate::rclone::commands::common::resolve_profile_settings(
         &app,
         &params.remote_name,

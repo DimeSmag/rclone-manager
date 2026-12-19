@@ -48,7 +48,6 @@ import {
   recommendedOption,
   resolveDestination,
   resolvePlan,
-  withoutResync,
 } from './wizard.util';
 
 const resolved = (goal: WizardGoalId, answers: WizardAnswers): WizardPlan => {
@@ -397,12 +396,11 @@ describe('buildPlanQuickRun', () => {
     expect(buildPlanQuickRun(plan, targets({ targetRemote: undefined }), 'c')).toBeNull();
   });
 
-  it('starts a two-way copy with resync and the schedule the plan starts with', () => {
+  it('builds a two-way copy with the schedule and no resync options', () => {
     const run = buildPlanQuickRun(resolved('devices', {}), targets(), 't');
     expect(run?.config.rclone).toEqual({
       path1: '/home/me/Docs',
       path2: 'drive:Docs',
-      resync: true,
     });
     expect(run?.config.app).toEqual({
       watchEnabled: true,
@@ -716,7 +714,11 @@ describe('dry run helpers', () => {
   it('turns a run into a dry run without schedules and out of the tray', () => {
     const dry = asDryRun(run);
     expect(dry.config.app).toEqual({ showOnTray: false });
-    expect(dry.config.rclone).toMatchObject({ dry_run: true, resync: true });
+    expect(dry.config.rclone).toEqual({
+      dry_run: true,
+      path1: '/home/me/Docs',
+      path2: 'drive:Docs',
+    });
     expect(run.config.rclone['dry_run']).toBeUndefined();
   });
 
@@ -725,13 +727,6 @@ describe('dry run helpers', () => {
       expect(asDryRun({ ...run, operationType }).config.rclone['combined']).toBe(true);
     }
     expect(asDryRun(run).config.rclone['combined']).toBeUndefined();
-  });
-
-  it('drops resync once the listings exist and leaves the rest alone', () => {
-    const kept = withoutResync(run.config);
-    expect(kept.rclone['resync']).toBeUndefined();
-    expect(kept.rclone['path1']).toBe('/home/me/Docs');
-    expect(run.config.rclone['resync']).toBe(true);
   });
 
   it('reads the counts of a dry run, with zero for missing stats', () => {

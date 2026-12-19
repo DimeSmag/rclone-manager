@@ -1,9 +1,10 @@
 @let s = state;
-<header data-tauri-drag-region>
+<header data-tauri-drag-region appEscapeClose [escapeCloseHandler]="closeOnEscape">
   @if (!s.isLoading() && !s.loadFailed() && s.remotes().length && s.step() !== 'working') {
     <button
       type="button"
       matIconButton
+      [disabled]="s.saveUnconfirmed()"
       [attr.aria-pressed]="s.settingsOpen()"
       [attr.aria-label]="'modals.wizard.settings.title' | translate"
       [attr.title]="'modals.wizard.settings.title' | translate"
@@ -156,8 +157,15 @@
       <button matButton="filled" data-tone="primary" (click)="s.toggleSettings()">
         {{ 'modals.wizard.settings.done' | translate }}
       </button>
+    } @else if (s.saveRecoveryUnavailable()) {
+      <span class="spacer"></span>
+      <button matButton="filled" data-tone="primary" (click)="s.close()">
+        {{ 'common.close' | translate }}
+      </button>
     } @else {
-      <button matButton (click)="s.back()">{{ 'common.back' | translate }}</button>
+      <button matButton [disabled]="s.saveUnconfirmed()" (click)="s.back()">
+        {{ 'common.back' | translate }}
+      </button>
       <span class="spacer"></span>
       @switch (s.step()) {
         @case ('where') {
@@ -184,11 +192,16 @@
           <button
             matButton="filled"
             data-tone="primary"
-            [disabled]="s.blockedByMountPlugin() || s.preview().state === 'running'"
+            [disabled]="
+              s.blockedByMountPlugin() ||
+              s.previewBlocksStart() ||
+              s.destinationPending() ||
+              s.reviewTargetChanged()
+            "
             (click)="s.apply()"
           >
-            <mat-icon svgIcon="play"></mat-icon>
-            {{ 'modals.wizard.review.start' | translate }}
+            <mat-icon [svgIcon]="s.saveUnconfirmed() ? 'refresh' : 'play'"></mat-icon>
+            {{ (s.saveUnconfirmed() ? 'common.retry' : 'modals.wizard.review.start') | translate }}
           </button>
         }
       }

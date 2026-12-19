@@ -80,11 +80,12 @@ pub async fn mkdir(
     origin: Option<Origin>,
     group: Option<String>,
     backend_name: Option<String>,
+    backend_revision: Option<String>,
 ) -> Result<(), String> {
     debug!("mkdir: remote={remote} path={path}");
     let backend = app
         .state::<crate::rclone::backend::BackendManager>()
-        .get_active_checked(backend_name.as_deref())
+        .get_active_for_revision(backend_name.as_deref(), backend_revision.as_deref())
         .await?;
     let payload = json!({ "fs": &remote, "remote": &path });
     let metadata = JobMetadata::for_mutation(remote, vec![path], "", JobType::Mkdir, origin, group);

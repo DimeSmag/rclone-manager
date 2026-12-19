@@ -140,6 +140,7 @@ mod tests {
 
     fn index_params(rclone_config: Value) -> GenericTransferParams {
         GenericTransferParams {
+            resync: None,
             source: "s3:bucket/site".to_string(),
             dest: String::new(),
             rclone_config,

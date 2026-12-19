@@ -538,8 +538,17 @@ pub async fn refresh_configs(app: AppHandle) -> Result<(), String> {
 /// Get all remote settings from rcman sub-settings (including orphaned remotes)
 pub async fn get_settings(
     app: AppHandle,
+    backend_name: Option<String>,
 ) -> Result<std::collections::HashMap<String, crate::utils::types::remotes::RemoteSettings>, String>
 {
+    let backends = app.state::<BackendManager>();
+    let _selection = if let Some(backend_name) = backend_name.as_deref() {
+        let selection = backends.switch_lock.lock().await;
+        backends.get_active_checked(Some(backend_name)).await?;
+        Some(selection)
+    } else {
+        None
+    };
     let manager = app.state::<AppSettingsManager>();
     Ok(crate::utils::types::remotes::RemoteSettings::load_all(
         manager.inner(),

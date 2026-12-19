@@ -12,6 +12,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { TauriBaseService } from '../infrastructure/platform/tauri-base.service';
 import {
   BatchApiLabel,
+  BisyncResyncOptions,
   GlobalStats,
   JobInfo,
   JobActionType,
@@ -371,6 +372,9 @@ export class JobManagementService extends TauriBaseService {
       source?: Origin;
       noCache?: boolean;
       backendName?: string;
+      resync?: BisyncResyncOptions;
+      executeId?: string;
+      profileSnapshotId?: string;
     }
   ): Promise<number> {
     const lowercaseType = transferType.toLowerCase();
@@ -393,10 +397,10 @@ export class JobManagementService extends TauriBaseService {
     );
   }
 
-  async stopJob(jobid: number): Promise<void> {
+  async stopJob(jobid: number, backendName?: string): Promise<void> {
     await this.invokeWithNotification(
       'stop_job',
-      { jobid },
+      { jobid, ...(backendName !== undefined ? { backendName } : {}) },
       {
         errorKey: 'backendErrors.job.executionFailed',
         errorParams: { id: jobid.toString() },

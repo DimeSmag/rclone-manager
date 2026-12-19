@@ -34,6 +34,10 @@ pub struct Backend {
     #[serde(skip)]
     pub name: String,
 
+    /// In-memory identity of the connection settings, shared by its snapshots.
+    #[serde(skip)]
+    pub(crate) connection_revision: String,
+
     /// True = managed by app (Local), False = external (Remote)
     #[serde(default)]
     pub is_local: bool,
@@ -110,6 +114,7 @@ impl Backend {
     pub fn new_local(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            connection_revision: uuid::Uuid::new_v4().to_string(),
             is_local: true,
             is_auth_generated: false,
             host: "127.0.0.1".to_string(),
@@ -125,6 +130,7 @@ impl Backend {
     pub fn new_remote(name: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
         Self {
             name: name.into(),
+            connection_revision: uuid::Uuid::new_v4().to_string(),
             is_local: false,
             is_auth_generated: false,
             host: host.into(),
@@ -457,6 +463,7 @@ impl Backend {
 #[serde(rename_all = "camelCase")]
 pub struct BackendInfo {
     pub name: String,
+    pub connection_revision: String,
     pub is_local: bool,
     /// Runs inside the app through librclone: it has no address, API login or config path.
     pub is_in_process: bool,
@@ -486,6 +493,7 @@ impl BackendInfo {
     pub fn from_backend(backend: &Backend, is_active: bool) -> Self {
         Self {
             name: backend.name.clone(),
+            connection_revision: backend.connection_revision.clone(),
             is_local: backend.is_local,
             is_in_process: backend.is_librclone_local(),
             is_auth_generated: backend.is_auth_generated,

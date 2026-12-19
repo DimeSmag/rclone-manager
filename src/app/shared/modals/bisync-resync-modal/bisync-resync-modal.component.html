@@ -1,0 +1,31 @@
+<header>
+  <h2 mat-dialog-title>{{ 'dashboard.appDetail.resync' | translate }}</h2>
+</header>
+<main>
+  <strong>{{ data.target }} ({{ data.options.backendName }})</strong>
+  <div>
+    {{ 'modals.bisyncResync.path1' | translate }} <bdi>{{ data.options.path1 }}</bdi>
+  </div>
+  <div>
+    {{ 'modals.bisyncResync.path2' | translate }} <bdi>{{ data.options.path2 }}</bdi>
+  </div>
+  <p>
+    {{
+      (data.options.dryRun ? 'modals.bisyncResync.dryRun' : 'modals.bisyncResync.liveRun')
+        | translate
+    }}
+  </p>
+  <app-bisync-resync-mode [mode]="mode()" (modeChange)="mode.set($event)" />
+</main>
+<footer>
+  <button type="button" matButton mat-dialog-close>{{ 'common.cancel' | translate }}</button>
+  <button
+    type="button"
+    matButton="filled"
+    data-tone="warn"
+    [disabled]="!mode()"
+    (click)="confirm()"
+  >
+    {{ 'dashboard.appDetail.resync' | translate }}
+  </button>
+</footer>

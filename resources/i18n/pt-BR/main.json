@@ -2165,8 +2165,7 @@
       "transferStatistics": "Estatísticas de {{op}}",
       "dryRun": "Simulação (Dry Run)",
       "dryRunActive": "Tentativa em modo de simulação (dry-run) está ativa – não serão feitas alterações",
-      "resync": "Resincronizar",
-      "resyncActive": "O Resync está ativo - realizando uma re-sincronização completa",
+      "resync": "Ressincronizar",
       "remoteSettings": "Configurações do remoto",
       "indexSettings": "Configurações de Listagens de Diretório",
       "index": "Listagens de diretório",
@@ -3014,6 +3013,8 @@
       "remoteLabel": "Qual nuvem?",
       "recommended": "Recomendado",
       "applyFailed": "Não foi possível configurar. Verifique as pastas e tente de novo.",
+      "saveUnconfirmed": "Não foi possível confirmar se estas configurações foram salvas. Tente novamente antes de alterá-las.",
+      "saveRecoveryUnavailable": "A conexão com o servidor mudou e não foi possível confirmar se as configurações foram salvas. Feche o assistente e verifique se a configuração já existe.",
       "hello": {
         "created": "{{remote}} está pronto! O que você quer fazer com ele?",
         "default": "O que você quer fazer com sua nuvem?",
@@ -3098,7 +3099,7 @@
         },
         "where": {
           "stream": "Esta pasta é como uma porta: seus arquivos ficam na nuvem, aparecem aqui e são baixados quando você os abre. Escolha uma pasta vazia. Tudo o que você colocar nela também é salvo na nuvem.",
-          "twoWay": "Você pode escolher uma pasta que já usa. Na primeira vez, ela é comparada com a nuvem e as duas são unidas, sem apagar nada. Depois, uma mudança em um lado, inclusive apagar um arquivo, aparece no outro.",
+          "twoWay": "Você pode escolher uma pasta que já usa. Na primeira execução, a ressincronização cria as listas de arquivos. As próximas execuções propagam as alterações, inclusive exclusões, nos dois sentidos.",
           "mirror": "A pasta da nuvem ficará como uma cópia exata da sua. Os arquivos que estiverem nela e não estiverem na sua pasta serão apagados. O mais seguro é escolher uma pasta da nuvem nova ou vazia.",
           "streamWindows": "A nuvem aparece no Explorador de Arquivos como uma unidade, como um pen drive. Seus arquivos continuam na nuvem e são baixados quando você os abre. Você também pode escolher uma pasta no lugar. Tudo o que você colocar nela também é salvo na nuvem."
         }
@@ -3199,7 +3200,7 @@
         "heading": "Veja o que vai acontecer",
         "advanced": "Abrir no editor completo",
         "start": "Configurar e iniciar",
-        "firstRun": "A primeira execução compara os dois lados e os une. Pode demorar um pouco, e nada é apagado.",
+        "firstRun": "A primeira execução ressincroniza uma vez para criar as listas de arquivos. A pasta local é o caminho 1 e a nuvem é o caminho 2.",
         "startOnLogin": "Abrir também este app quando o computador ligar",
         "mountPlugin": {
           "title": "Falta mais uma coisa",
@@ -3264,7 +3265,7 @@
         "downloadLocalChange": "Nada na nuvem é alterado.",
         "twoWayChange": "Uma mudança em qualquer lado é copiada para o outro.",
         "twoWayDelete": "Um arquivo apagado de um lado é apagado do outro.",
-        "twoWayConflict": "Se um arquivo mudar dos dois lados, as duas versões são mantidas.",
+        "twoWayConflict": "Após a configuração, se um arquivo for alterado nos dois lados, a política padrão de conflitos da sincronização bidirecional mantém as duas versões.",
         "migrateCopy": "Cada arquivo é copiado para a nuvem nova.",
         "migrateKeep": "A nuvem antiga fica como está.",
         "migrateMove": "Os arquivos são removidos da nuvem antiga depois de copiados.",
@@ -3288,6 +3289,8 @@
       "preview": {
         "title": "Veja antes o que vai acontecer",
         "description": "Um teste compara os dois lados e lista cada arquivo que copiaria, substituiria ou apagaria. Nenhum arquivo é alterado.",
+        "bisyncMissingLocal": "A pasta local ainda não existe, então não é possível iniciar um teste sem criá-la. Você ainda pode configurar — a pasta será criada ao iniciar.",
+        "bisyncLocalUnavailable": "O teste exige uma pasta local que já exista. Verifique o caminho e as permissões da pasta.",
         "run": "Mostrar o que vai mudar",
         "running": "Comparando arquivos…",
         "checked": {
@@ -3342,8 +3345,8 @@
         "title": "Tudo pronto!",
         "stream": "Sua nuvem agora está em {{path}}.",
         "streamSaf": "Sua nuvem agora está no app Arquivos.",
-        "twoWayReady": "A primeira sincronização terminou. De agora em diante, os dois lados ficam iguais.",
-        "twoWayFailed": "Está configurado, mas a primeira sincronização não terminou.",
+        "twoWayReady": "A primeira sincronização terminou. As próximas execuções usarão a sincronização bidirecional normal.",
+        "twoWayFailed": "A configuração foi salva. Se o resultado for incerto, verifique o status da tarefa. Se precisar recriar as listas de arquivos, use “Ressincronizar” na configuração salva.",
         "started": "Começou. Você pode acompanhar o progresso no app.",
         "checkStarted": "A verificação começou. Quando terminar, você poderá ver quais arquivos diferem.",
         "findIt": "Depois você encontra em Flow › Execuções Rápidas como “{{name}}”.",
@@ -3428,6 +3431,26 @@
         "title": "Remover esta configuração?",
         "remove": "Remover"
       }
+    },
+    "bisyncResync": {
+      "path1": "Caminho 1",
+      "path2": "Caminho 2",
+      "dryRun": "Simulação. Os arquivos permanecerão como estão.",
+      "liveRun": "Execução real. Os arquivos podem ser alterados.",
+      "mode": "Versão a manter",
+      "warning": "A ressincronização pode sobrescrever versões existentes dos arquivos e ignora o tratamento normal de conflitos da sincronização bidirecional.",
+      "help": "A escolha vale só para esta execução. Se o rclone não puder comparar as datas de modificação ou os tamanhos no modo escolhido, ele dará preferência ao caminho 1.",
+      "modes": {
+        "path1": "Caminho 1",
+        "path2": "Caminho 2",
+        "newer": "Versão mais recente",
+        "older": "Versão mais antiga",
+        "larger": "Arquivo maior",
+        "smaller": "Arquivo menor"
+      },
+      "previewCancelling": "Parando a prévia…",
+      "previewCancelFailed": "Não foi possível confirmar que a prévia parou. Verifique o status da tarefa.",
+      "previewCleanupFailed": "Não foi possível remover a prévia temporária. Tente removê-la novamente no assistente."
     }
   },
   "nautilus": {
@@ -4166,9 +4189,10 @@
       "sourceOverlapsDestination": "A origem {{source}} e o destino {{destination}} se sobrepõem: um está dentro do outro. Escolha um destino que não se sobreponha a nenhuma origem.",
       "overlappingRemotes": "A origem e o destino se sobrepõem: um está dentro do outro. Escolha um destino fora da origem ou exclua-o com uma regra de filtro.",
       "backupDirOverlaps": "“Diretório de Cópias de Segurança” não pode ficar dentro da origem nem do destino, nem contê-los.",
-      "bisyncAborted": "O Bisync parou após um erro, e as próximas execuções costumam parar da mesma forma. Execute-o uma vez com “Ressincronizar” ativado para continuar. Para que as próximas execuções se recuperem sozinhas, ative “Resistente” e “Recuperar”.",
+      "bisyncAborted": "A sincronização bidirecional parou após um erro. Confira os dois caminhos e, se precisar recriar as listas de arquivos, use “Ressincronizar” para uma única execução.",
       "bisyncWorkdirUnavailable": "O diretório de trabalho padrão do Bisync não está disponível no Android.",
-      "bisyncWorkdirCreateFailed": "Não foi possível criar o diretório de trabalho padrão do Bisync no Android."
+      "bisyncWorkdirCreateFailed": "Não foi possível criar o diretório de trabalho padrão do Bisync no Android.",
+      "bisyncTargetChanged": "A conexão com o servidor, os caminhos ou a configuração da simulação mudaram. Revise as configurações atuais e confirme novamente."
     },
     "serve": {
       "remoteEmpty": "O nome remoto não pode estar vazio",
@@ -4296,6 +4320,7 @@
       "profileNotRunning": "Nenhuma tarefa {{jobType}} ativa encontrada para o perfil '{{profile}}' em {{remote}}",
       "stopped": "Tarefa interrompida",
       "failed": "A tarefa falhou",
+      "startUnconfirmed": "Não foi possível confirmar se o rclone iniciou a tarefa.",
       "lost": "O Rclone não reconhece mais esta tarefa. Ela expirou após terminar ou o motor foi reiniciado, então o resultado não está disponível.",
       "notRetryable": "Esta tarefa não pode ser repetida: só é possível repetir uma tarefa que falhou ou foi parada e que foi iniciada depois que o app foi aberto."
     },

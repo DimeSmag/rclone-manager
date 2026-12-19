@@ -36,6 +36,7 @@ const JOB_FIRST_POLLS_MS: [u64; 4] = [50, 100, 200, 350];
 /// faster than this either. Each poll also fetches the transfer history, so this spares the CPU.
 const JOB_HIDDEN_POLL_INTERVAL_MS: u64 = 2000;
 const MAX_CONSECUTIVE_ERRORS: u8 = 3;
+const JOB_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The start of the stats group of every job this app lists, see [`JobMetadata::from_group`].
 const GROUP_PREFIX: &str = "rcm";
 const QUERY_GROUP_PREFIX: &str = "rcm-query";
@@ -101,6 +102,10 @@ pub struct JobMetadata {
     /// True when the job was submitted with `DryRun: true` (no actual changes).
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(skip)]
+    pub(crate) resync: Option<crate::utils::types::remotes::BisyncResyncOptions>,
+    #[serde(skip)]
+    pub(crate) preview: bool,
     #[serde(default)]
     pub parent_job_id: Option<u64>,
     #[serde(default)]
@@ -122,6 +127,10 @@ pub struct JobMetadata {
 }
 
 impl JobMetadata {
+    pub(super) fn requires_start_confirmation(&self) -> bool {
+        self.resync.is_some() || self.preview
+    }
+
     #[must_use]
     pub fn new(
         remote_name: impl Into<String>,
@@ -139,6 +148,8 @@ impl JobMetadata {
             group: None,
             no_cache: false,
             dry_run: false,
+            resync: None,
+            preview: false,
             parent_job_id: None,
             execute_id: None,
             transfer_options: None,
@@ -379,7 +390,8 @@ impl JobRequest {
     fn for_retry(endpoint: &str, payload: &Value, metadata: &JobMetadata) -> Option<Self> {
         // The original payload points at a snapshot that will be removed. Running the
         // profile again creates a fresh snapshot through the normal transfer entry point.
-        let retryable = metadata.vss_session.is_none()
+        let retryable = metadata.resync.is_none()
+            && metadata.vss_session.is_none()
             && !metadata.no_cache
             && metadata.job_type != JobType::Mount
             && matches!(metadata.starter, None | Some(Starter::Profile { .. }));
@@ -489,14 +501,32 @@ pub async fn submit_job_with_options(
     };
     metadata.prepare_execution();
     let request = JobRequest::for_retry(endpoint, &payload, &metadata).map(Arc::new);
-    let jobid = send_job_request(
+    let jobid = match send_job_request(
         &app,
         context.transport.as_ref(),
         endpoint,
         payload,
         &metadata,
     )
-    .await?;
+    .await
+    {
+        Ok(jobid) => jobid,
+        Err(error) => {
+            if error.unconfirmed
+                && !metadata.preview
+                && let Some(Starter::QuickRun {
+                    id, workflow: None, ..
+                }) = &metadata.starter
+                && let Some(execute_id) = metadata.execute_id.as_deref()
+                && let Some(manager) = app.try_state::<BackendManager>()
+            {
+                manager
+                    .quick_run_launches_for(&context.backend_name)
+                    .record_unconfirmed(id, execute_id);
+            }
+            return Err(error.message);
+        }
+    };
 
     if !metadata.no_cache {
         context
@@ -544,13 +574,18 @@ pub async fn submit_job_with_options(
     })
 }
 
+struct SendJobError {
+    message: String,
+    unconfirmed: bool,
+}
+
 async fn send_job_request(
     app: &AppHandle,
     transport: &dyn RcloneTransport,
     endpoint: &str,
     payload: Value,
     metadata: &JobMetadata,
-) -> Result<u64, String> {
+) -> Result<u64, SendJobError> {
     let mut payload = payload;
     // A job is started in the background; rclone answers at once with its id.
     if let Some(request) = payload.as_object_mut() {
@@ -566,12 +601,38 @@ async fn send_job_request(
         }
     }
 
-    let response_json = transport
-        .rpc(endpoint, Some(&payload))
-        .await
-        .map_err(|e| crate::localized_error!("backendErrors.request.failed", "error" => e))?;
+    let confirm_start = metadata.requires_start_confirmation();
+    let unconfirmed_start = |error: String| SendJobError {
+        message: if confirm_start {
+            warn!(
+                "Could not confirm submission of '{}': {error}",
+                metadata.group_name()
+            );
+            crate::localized_error!("backendErrors.job.startUnconfirmed")
+        } else {
+            error
+        },
+        unconfirmed: true,
+    };
+    let response_json = if confirm_start {
+        transport
+            .rpc_with_timeout(endpoint, Some(&payload), JOB_CONTROL_TIMEOUT)
+            .await
+    } else {
+        transport.rpc(endpoint, Some(&payload)).await
+    }
+    .map_err(|error| {
+        let message = crate::localized_error!("backendErrors.request.failed", "error" => error);
+        match error {
+            BackendError::Rpc { status, .. } if !matches!(status, 502..=504) => SendJobError {
+                message,
+                unconfirmed: false,
+            },
+            _ => unconfirmed_start(message),
+        }
+    })?;
 
-    let jobid = parse_job_response(&response_json)?;
+    let jobid = parse_job_response(&response_json).map_err(unconfirmed_start)?;
 
     let redacted_payload = redact_value(&payload, app);
 
@@ -870,10 +931,10 @@ async fn monitor_job(
     loop {
         if !metadata.no_cache {
             let status = job_cache
-                .get_execution_status(jobid, metadata.execute_id.as_deref())
+                .get_execution_state(jobid, metadata.execute_id.as_deref())
                 .await;
 
-            if status.is_none_or(|status| status == JobStatus::Stopped) {
+            if status.is_none_or(|(status, _)| status == JobStatus::Stopped) {
                 info!("Monitoring for job {jobid} stopped: execution removed or marked Stopped.");
                 return end_unfinished(&context, jobid, &metadata, &app, None).await;
             }
@@ -1227,8 +1288,15 @@ async fn collect_final_stats(
     stats
 }
 
-pub async fn stop_job(app: AppHandle, jobid: u64) -> Result<(), String> {
-    let backend = app.state::<BackendManager>().get_active().await;
+pub async fn stop_job(
+    app: AppHandle,
+    jobid: u64,
+    backend_name: Option<String>,
+) -> Result<(), String> {
+    let backend = app
+        .state::<BackendManager>()
+        .get_active_checked(backend_name.as_deref())
+        .await?;
     stop_job_on_backend(app, backend, jobid).await
 }
 
@@ -1282,7 +1350,7 @@ pub(crate) async fn stop_job_on_backend(
         .rpc_with_timeout(
             job::STOP,
             Some(&json!({ "jobid": jobid })),
-            Duration::from_secs(10),
+            JOB_CONTROL_TIMEOUT,
         )
         .await;
 
@@ -1309,7 +1377,7 @@ pub(crate) async fn stop_job_on_backend(
         }
     }
 
-    job_cache.stop_job(jobid).await?;
+    job_cache.stop_job(jobid, None).await?;
 
     log_operation(
         LogLevel::Info,
@@ -1321,6 +1389,335 @@ pub(crate) async fn stop_job_on_backend(
 
     info!("Stopped job {jobid}");
     Ok(())
+}
+
+pub(crate) async fn stop_rclone_job_group(
+    transport: &dyn RcloneTransport,
+    group: &str,
+) -> Result<(), BackendError> {
+    match transport
+        .rpc_with_timeout(
+            job::STOPGROUP,
+            Some(&json!({ "group": group })),
+            JOB_CONTROL_TIMEOUT,
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(BackendError::Rpc { ref message, .. }) if message.contains("no jobs in group") => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolves a wizard Resync against the rclone instance that received it. When the start
+/// response was lost, an empty list alone cannot distinguish a completed run from a late start.
+pub async fn stop_resync_execution(
+    app: AppHandle,
+    backend_name: String,
+    backend_revision: String,
+    execute_id: String,
+    remote_name: String,
+    starter: Starter,
+    start_confirmed: bool,
+) -> Result<(), String> {
+    let manager = app.state::<BackendManager>();
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+    let backend = manager
+        .get(&backend_name)
+        .await
+        .filter(|backend| backend.connection_revision == backend_revision)
+        .ok_or_else(lost)?;
+    let quick_run_id = match &starter {
+        Starter::QuickRun {
+            id, workflow: None, ..
+        } => Some(id.as_str()),
+        _ => None,
+    };
+    let launches = quick_run_id.map(|_| manager.quick_run_launches_for(&backend_name));
+    if let (Some(id), Some(launches)) = (quick_run_id, launches.as_ref())
+        && launches.is_stop_confirmed(id, &execute_id)
+    {
+        return Ok(());
+    }
+    let matches = |kind: &JobType, remote: &str, id: Option<&str>, source: Option<&Starter>| {
+        kind == &JobType::Bisync
+            && id == Some(execute_id.as_str())
+            && match &starter {
+                Starter::QuickRun { id, .. } => starter::quick_run_id(source) == Some(id),
+                _ => remote == remote_name && source == Some(&starter),
+            }
+    };
+    let jobs = manager.job_cache_for(&backend_name);
+    let cached_jobs = jobs.get_jobs().await;
+    let cached_match = cached_jobs.iter().find(|job| {
+        matches(
+            &job.job_type,
+            &job.remote_name,
+            job.execute_id.as_deref(),
+            job.starter.as_ref(),
+        )
+    });
+    let has_unconfirmed = match (quick_run_id, launches.as_ref()) {
+        (Some(id), Some(launches)) => launches.is_unconfirmed(id, &execute_id),
+        _ => false,
+    };
+    let known = (start_confirmed && !has_unconfirmed) || cached_match.is_some();
+    let transport = RoutingTransport::for_backend(app, backend);
+    let found = if let Some(job) = cached_match {
+        if job.status != JobStatus::Completed {
+            stop_cached_rclone_job(transport.as_ref(), &jobs, job, true).await?;
+        }
+        true
+    } else {
+        stop_matching_rclone_jobs(transport.as_ref(), |job| {
+            matches(
+                &job.job_type,
+                &job.remote_name,
+                job.execute_id.as_deref(),
+                job.starter.as_ref(),
+            )
+        })
+        .await?
+    };
+    if found && let (Some(id), Some(launches)) = (quick_run_id, launches.as_ref()) {
+        launches.record_confirmed_stop(id, &execute_id);
+    }
+    if known || found { Ok(()) } else { Err(lost()) }
+}
+
+pub(crate) async fn stop_cached_rclone_job(
+    transport: &dyn RcloneTransport,
+    cache: &JobCache,
+    job: &JobInfo,
+    wait: bool,
+) -> Result<(), String> {
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+    let execution = job.execute_id.as_deref().ok_or_else(lost)?;
+    if JobMetadata::from_group(&job.group)
+        .and_then(|meta| meta.execute_id)
+        .as_deref()
+        != Some(execution)
+    {
+        return Err(lost());
+    }
+    stop_rclone_job_group(transport, &job.group)
+        .await
+        .map_err(|_| lost())?;
+    if wait {
+        wait_for_job_to_finish(transport, job.jobid, &job.group, Duration::from_secs(30)).await?;
+    }
+    // The cache may have evicted or replaced the entry while rclone was stopping the group.
+    let _ = cache.stop_job(job.jobid, Some(execution)).await;
+    Ok(())
+}
+
+pub(crate) struct StopExecutionsOutcome {
+    pub(crate) resolved: std::collections::HashSet<String>,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) async fn stop_matching_rclone_jobs(
+    transport: &dyn RcloneTransport,
+    matches: impl Fn(&JobMetadata) -> bool,
+) -> Result<bool, String> {
+    let (matched, outcome) = stop_matching_rclone_jobs_inner(transport, matches).await?;
+    if let Some(error) = outcome.error {
+        return Err(error);
+    }
+    Ok(matched)
+}
+
+pub(crate) async fn stop_matching_rclone_executions(
+    transport: &dyn RcloneTransport,
+    matches: impl Fn(&JobMetadata) -> bool,
+) -> Result<StopExecutionsOutcome, String> {
+    let (_, outcome) = stop_matching_rclone_jobs_inner(transport, matches).await?;
+    Ok(outcome)
+}
+
+async fn stop_matching_rclone_jobs_inner(
+    transport: &dyn RcloneTransport,
+    matches: impl Fn(&JobMetadata) -> bool,
+) -> Result<(bool, StopExecutionsOutcome), String> {
+    let lost = || crate::localized_error!("backendErrors.job.lost");
+
+    let list = transport
+        .rpc_with_timeout(job::LIST, None, JOB_CONTROL_TIMEOUT)
+        .await
+        .map_err(|_| lost())?;
+    let engine_id = list["executeId"].as_str().ok_or_else(lost)?;
+    let running: Vec<u64> =
+        serde_json::from_value(list["runningIds"].clone()).map_err(|_| lost())?;
+    let mut finished: Vec<u64> =
+        serde_json::from_value(list["finishedIds"].clone()).map_err(|_| lost())?;
+    finished.sort_unstable();
+    let mut matched = false;
+    let mut resolved = std::collections::HashSet::new();
+    let mut first_error = None;
+    let mut finished_executions = std::collections::HashSet::new();
+    let mut running_groups =
+        std::collections::BTreeMap::<String, (Option<String>, Vec<u64>)>::new();
+    let mut register = |jobid: u64, status: &Value| -> Result<(), String> {
+        if status["error"] == "job not found" {
+            return Ok(());
+        }
+        let group = status["group"]
+            .as_str()
+            .filter(|_| {
+                status["finished"].is_boolean()
+                    && status["id"] == jobid
+                    && status["executeId"] == engine_id
+            })
+            .ok_or_else(lost)?;
+        if let Some(job) = JobMetadata::from_group(group).filter(|job| matches(job)) {
+            matched = true;
+            if status["finished"] == false {
+                running_groups
+                    .entry(group.to_owned())
+                    .or_insert_with(|| (job.execute_id, Vec::new()))
+                    .1
+                    .push(jobid);
+            } else if let Some(exec) = job.execute_id {
+                finished_executions.insert(exec);
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(JOB_CONTROL_TIMEOUT, async {
+        for ids in running.chunks(16) {
+            let inputs: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"_path": job::STATUS, "jobid": id}))
+                .collect();
+            let response = transport
+                .rpc(job::BATCH, Some(&json!({"inputs": inputs})))
+                .await
+                .map_err(|_| lost())?;
+            let results = response["results"]
+                .as_array()
+                .filter(|results| results.len() == ids.len())
+                .ok_or_else(lost)?;
+            for (&jobid, status) in ids.iter().zip(results) {
+                register(jobid, status)?;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| lost())??;
+    // Completed RC jobs can hold large outputs, including earlier job/batch results.
+    // A slow history probe must not prevent stopping a running execution we already found.
+    let _ = tokio::time::timeout(JOB_CONTROL_TIMEOUT, async {
+        for jobid in finished.into_iter().rev().take(8) {
+            match rclone_job_status(transport, jobid).await {
+                Ok(Some(status)) => register(jobid, &status)?,
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await;
+    let mut pending_by_exec = std::collections::HashMap::<String, usize>::new();
+    for (exec, _) in running_groups.values() {
+        if let Some(exec) = exec {
+            *pending_by_exec.entry(exec.clone()).or_insert(0) += 1;
+        }
+    }
+    for exec in finished_executions {
+        if !pending_by_exec.contains_key(&exec) {
+            resolved.insert(exec);
+        }
+    }
+    for (group, (exec, jobs)) in running_groups {
+        let mut group_stopped = stop_rclone_job_group(transport, &group).await.is_ok();
+        if group_stopped {
+            for jobid in jobs {
+                if wait_for_job_to_finish(transport, jobid, &group, Duration::from_secs(30))
+                    .await
+                    .is_err()
+                {
+                    group_stopped = false;
+                    break;
+                }
+            }
+        }
+        if group_stopped {
+            if let Some(exec) = exec
+                && let Some(remaining) = pending_by_exec.get_mut(&exec)
+            {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    resolved.insert(exec);
+                }
+            }
+        } else if first_error.is_none() {
+            first_error = Some(lost());
+        }
+    }
+    Ok((
+        matched,
+        StopExecutionsOutcome {
+            resolved,
+            error: first_error,
+        },
+    ))
+}
+
+pub(crate) async fn rclone_job_status(
+    transport: &dyn RcloneTransport,
+    jobid: u64,
+) -> Result<Option<Value>, String> {
+    match transport
+        .rpc_with_timeout(
+            job::STATUS,
+            Some(&json!({"jobid": jobid})),
+            JOB_CONTROL_TIMEOUT,
+        )
+        .await
+    {
+        Ok(status) => Ok(Some(status)),
+        Err(BackendError::Rpc {
+            status: 500,
+            message,
+            ..
+        }) if message.contains("job not found") => Ok(None),
+        Err(_) => Err(crate::localized_error!("backendErrors.job.lost")),
+    }
+}
+
+pub(crate) async fn wait_for_job_to_finish(
+    transport: &dyn RcloneTransport,
+    jobid: u64,
+    group: &str,
+    deadline: Duration,
+) -> Result<(), String> {
+    tokio::time::timeout(deadline, async {
+        loop {
+            match rclone_job_status(transport, jobid).await? {
+                None => return Ok(()),
+                Some(status)
+                    if status["group"]
+                        .as_str()
+                        .is_some_and(|current| current != group) =>
+                {
+                    return Ok(());
+                }
+                Some(status) if status["group"] == group && status["finished"] == true => {
+                    return Ok(());
+                }
+                Some(status) if status["group"] == group && status["finished"] == false => {}
+                Some(_) => return Err(crate::localized_error!("backendErrors.job.lost")),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| crate::localized_error!("backendErrors.job.lost"))
 }
 
 pub async fn stop_jobs_by_group(app: AppHandle, group: String) -> Result<(), String> {
@@ -1346,30 +1743,15 @@ pub async fn stop_jobs_by_group(app: AppHandle, group: String) -> Result<(), Str
         }
     }
 
-    if rclone_jobs {
-        let stop_result = transport
-            .rpc_with_timeout(
-                job::STOPGROUP,
-                Some(&json!({ "group": group })),
-                Duration::from_secs(10),
-            )
-            .await;
-
-        match stop_result {
-            Ok(_) => {}
-            Err(BackendError::Rpc { ref message, .. }) if message.contains("no jobs in group") => {}
-            Err(e) => {
-                let error = e.to_string();
-                error!("Failed to stop jobs in group {group}: {error}");
-                return Err(error);
-            }
-        }
+    if rclone_jobs && let Err(error) = stop_rclone_job_group(transport.as_ref(), &group).await {
+        error!("Failed to stop jobs in group {group}: {error}");
+        return Err(error.to_string());
     }
 
     // Also the jobs that joined the group meanwhile: rclone stopped them too.
     for job in job_cache.get_active_jobs().await {
         if job.group == group {
-            let _ = job_cache.stop_job(job.jobid).await;
+            let _ = job_cache.stop_job(job.jobid, None).await;
         }
     }
 
@@ -1426,6 +1808,36 @@ mod tests {
         assert!(request.payload["inputs"][0].get("_group").is_none());
         assert_eq!(request.payload["_config"], json!({"Transfers": 2}));
         assert_eq!(request.payload["inputs"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bisync_resync_is_not_serialized_or_recovered_from_a_job_group() {
+        let mut metadata =
+            JobMetadata::new("drive", JobType::Bisync, vec!["/local".into()], "drive:")
+                .with_starter(Some(Starter::profile("Daily")));
+        metadata.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
+            backend_name: "Local".into(),
+            backend_revision: String::new(),
+            path1: "/local".into(),
+            path2: "drive:".into(),
+            dry_run: false,
+            mode: None,
+        });
+        let serialized = serde_json::to_value(&metadata).unwrap();
+        assert!(serialized.get("resync").is_none());
+        assert!(
+            serde_json::from_value::<JobMetadata>(serialized)
+                .unwrap()
+                .resync
+                .is_none()
+        );
+        let (_, adopted, _) = adoptable_job(&json!({
+            "id": 1,
+            "finished": false,
+            "group": metadata.group_name(),
+        }))
+        .unwrap();
+        assert!(adopted.resync.is_none());
     }
 
     #[test]
@@ -2036,12 +2448,15 @@ mod tests {
                         app.clone(),
                         crate::utils::types::remotes::OperationType::Sync,
                         crate::utils::types::remotes::ProfileParams {
+                            resync: None,
                             remote_name: "gdrive".into(),
                             profile_name: "daily".into(),
                             backend_name: Some("A".into()),
                             source: Some(Origin::Automation),
                             no_cache: None,
                             scoped_targets: None,
+                            wizard_execute_id: None,
+                            profile_snapshot_id: None,
                             execute_id: execution.clone(),
                         },
                     )
@@ -2245,5 +2660,31 @@ mod tests {
             JobMetadata::new("gdrive:", JobType::Sync, vec!["src".into()], "dst")
                 .with_dry_run(true);
         assert!(standalone_dry_run.should_announce());
+    }
+
+    #[test]
+    fn requires_start_confirmation_is_limited_to_resync_and_temporary_previews() {
+        let regular_dry_run =
+            JobMetadata::new("gdrive:", JobType::Copy, vec!["/a".into()], "gdrive:a")
+                .with_starter(Some(Starter::quick_run("qr-1", "Copy", None)))
+                .with_dry_run(true);
+        assert!(!regular_dry_run.requires_start_confirmation());
+
+        let mut temporary_preview = regular_dry_run.clone();
+        temporary_preview.preview = true;
+        assert!(temporary_preview.requires_start_confirmation());
+
+        let mut explicit_resync =
+            JobMetadata::new("gdrive:", JobType::Bisync, vec!["/a".into()], "gdrive:a")
+                .with_starter(Some(Starter::profile("Daily".to_owned())));
+        explicit_resync.resync = Some(crate::utils::types::remotes::BisyncResyncOptions {
+            backend_name: "Local".into(),
+            backend_revision: "rev-1".into(),
+            path1: "/a".into(),
+            path2: "gdrive:a".into(),
+            dry_run: false,
+            mode: None,
+        });
+        assert!(explicit_resync.requires_start_confirmation());
     }
 }

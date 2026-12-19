@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { computed, Signal, signal } from '@angular/core';
-import { of } from 'rxjs';
+import { of, Subject } from 'rxjs';
 
 import { JobInfo } from '@app/types';
 import { AppDetailComponent } from './app-detail.component';
@@ -24,6 +24,8 @@ import { SettingsPanelComponent } from '../../../../shared/detail-shared/setting
 import {
   ActionState,
   Automation,
+  BisyncResyncMode,
+  StartJobEvent,
   MountedRemote,
   PathDisplayConfig,
   RepairSheetType,
@@ -103,6 +105,7 @@ describe('AppDetailComponent', () => {
     validateCron: ReturnType<typeof vi.fn>;
   };
   const activeBackend = signal('Local');
+  const activeConnectionRevision = signal('revision');
 
   let appSettingsServiceMock: {
     isTrayAvailable: ReturnType<typeof signal<boolean>>;
@@ -120,6 +123,7 @@ describe('AppDetailComponent', () => {
 
   beforeEach(() => {
     activeBackend.set('Local');
+    activeConnectionRevision.set('revision');
     remoteFacadeMock = {
       selectedRemote: signal<Remote | null>({
         name: 'test-remote',
@@ -190,7 +194,7 @@ describe('AppDetailComponent', () => {
         { provide: JobManagementService, useValue: jobServiceMock },
         { provide: QuickRunService, useValue: quickRunServiceMock },
         { provide: AutomationService, useValue: automationServiceMock },
-        { provide: BackendService, useValue: { activeBackend } },
+        { provide: BackendService, useValue: { activeBackend, activeConnectionRevision } },
         { provide: AppSettingsService, useValue: appSettingsServiceMock },
         { provide: SystemHealthService, useValue: systemHealthMock },
         { provide: UiStateService, useValue: uiStateMock },
@@ -213,6 +217,164 @@ describe('AppDetailComponent', () => {
     component = fixture.componentInstance;
     fixture.componentRef.setInput('mainOperationType', 'mount');
     fixture.componentRef.setInput('remoteSettings', { mountConfigs: {} });
+  });
+
+  it.each([
+    { action: 'confirm' },
+    { action: 'quick run confirm', flags: { backend: { dry_run: true } } },
+    { action: 'quick run confirm', flat: true, flags: { DryRun: true } },
+    { action: 'quick run confirm', flags: { backend: { _config: { DryRun: true } } } },
+    {
+      action: 'quick run confirm',
+      flags: { backend: { dry_run: true }, dry_run: false },
+      dryRun: false,
+    },
+    { action: 'cancel' },
+    { action: 'backend change' },
+    { action: 'connection revision change' },
+    { action: 'quick run change' },
+  ])(
+    'emits the captured one-time resync only after a valid confirmation ($action, $flags)',
+    ({ action, flags = { dry_run: true }, dryRun = true, flat = false }) => {
+      const rclone = {
+        path1: '/local/$(os)',
+        path2: 'drive:folder',
+        resyncMode: 'newer',
+        ...flags,
+      };
+      fixture.componentRef.setInput('mainOperationType', 'operations');
+      fixture.componentRef.setInput('selectedSyncOperation', 'bisync');
+      fixture.componentRef.setInput('remoteSettings', {
+        bisyncConfigs: { Default: { app: {}, rclone } },
+      });
+      if (action.startsWith('quick run')) {
+        fixture.componentRef.setInput('mode', 'quickRun');
+        fixture.componentRef.setInput('quickRun', {
+          id: 'qr-a',
+          name: 'First',
+          operationType: 'bisync',
+          remoteName: 'drive',
+          config: flat ? rclone : { app: {}, rclone },
+        });
+      }
+      const closed = new Subject<BisyncResyncMode | undefined>();
+      const dialog = TestBed.inject(MatDialog);
+      const close = vi.fn();
+      vi.mocked(dialog.open).mockReturnValue({
+        afterClosed: () => closed,
+        close,
+      } as unknown as ReturnType<MatDialog['open']>);
+      const events: StartJobEvent[] = [];
+      component.startJob.subscribe(event => events.push(event));
+
+      fixture.detectChanges();
+      expect(component.controlConfigs()[0].pathConfig).toMatchObject({
+        source: '/local/$(os)',
+        destination: 'drive:folder',
+        hasSource: true,
+        hasDestination: true,
+      });
+      expect(component.isDryRun()).toBe(dryRun);
+      component.confirmResync();
+      expect(dialog.open).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(dialog.open).mock.calls[0][1]?.data).toMatchObject({
+        options: {
+          backendName: 'Local',
+          backendRevision: 'revision',
+          path1: '/local/$(os)',
+          path2: 'drive:folder',
+          dryRun,
+        },
+        preference: 'newer',
+      });
+      if (action === 'backend change') activeBackend.set('NAS');
+      if (action === 'connection revision change') activeConnectionRevision.set('changed');
+      if (action === 'quick run change') {
+        fixture.componentRef.setInput('quickRun', { ...component.quickRun(), id: 'qr-b' });
+      }
+      fixture.detectChanges();
+      expect(close).toHaveBeenCalledTimes(action.endsWith('change') ? 1 : 0);
+      closed.next(action === 'cancel' ? undefined : 'path2');
+      closed.complete();
+
+      expect(events).toEqual(
+        action === 'confirm' || action === 'quick run confirm'
+          ? [
+              {
+                type: 'bisync',
+                ...(action === 'confirm'
+                  ? { remoteName: 'test-remote', profileName: 'Default' }
+                  : { remoteName: 'drive', profileName: 'First', quickRunId: 'qr-a' }),
+                resync: {
+                  backendName: 'Local',
+                  backendRevision: 'revision',
+                  path1: '/local/$(os)',
+                  path2: 'drive:folder',
+                  dryRun,
+                  mode: 'path2',
+                },
+              },
+            ]
+          : []
+      );
+      expect(remoteFacadeMock.updateRemoteSettings).not.toHaveBeenCalled();
+      expect(quickRunServiceMock.save).not.toHaveBeenCalled();
+    }
+  );
+
+  it('preserves the paths and preference when toggling dry run on a flat bisync Quick Run', async () => {
+    const config = { path1: '/local', path2: 'drive:folder', resyncMode: 'newer', DryRun: true };
+    const quickRun = {
+      id: 'qr-a',
+      name: 'First',
+      operationType: 'bisync',
+      remoteName: 'drive',
+      config,
+    };
+    fixture.componentRef.setInput('mode', 'quickRun');
+    fixture.componentRef.setInput('quickRun', quickRun);
+    expect(component.isDryRun()).toBe(true);
+
+    await component.toggleDryRun();
+    expect(quickRunServiceMock.save).toHaveBeenCalledExactlyOnceWith({
+      ...quickRun,
+      config: { path1: '/local', path2: 'drive:folder', resyncMode: 'newer', dry_run: false },
+    });
+    expect(config.DryRun).toBe(true);
+  });
+
+  it('supports single-element array bisync paths and disables Resync for invalid configs', () => {
+    const dialog = TestBed.inject(MatDialog);
+    vi.spyOn(dialog, 'open').mockReturnValue({
+      afterClosed: () => new Subject<BisyncResyncMode | undefined>().asObservable(),
+      close: vi.fn(),
+    } as never);
+
+    fixture.componentRef.setInput('mainOperationType', 'operations');
+    fixture.componentRef.setInput('selectedSyncOperation', 'bisync');
+    fixture.componentRef.setInput('remoteSettings', {
+      bisyncConfigs: {
+        Default: { app: {}, rclone: { path1: ['/local'], path2: 'drive:folder' } },
+      },
+    });
+    expect(component['resyncTarget']()).toMatchObject({
+      options: { path1: '/local', path2: 'drive:folder', dryRun: false },
+    });
+    component.confirmResync();
+    expect(dialog.open).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dialog.open).mock.calls[0][1]?.data).toMatchObject({
+      options: { path1: '/local', path2: 'drive:folder', dryRun: false },
+    });
+
+    vi.mocked(dialog.open).mockClear();
+    fixture.componentRef.setInput('remoteSettings', {
+      bisyncConfigs: {
+        Default: { app: {}, rclone: { path1: ['/a', '/b'], path2: 'drive:folder' } },
+      },
+    });
+    expect(component['resyncTarget']()).toBeNull();
+    component.confirmResync();
+    expect(dialog.open).not.toHaveBeenCalled();
   });
 
   it('shows each automatic mount in Monitoring and Configuration as its assigned drive changes', () => {

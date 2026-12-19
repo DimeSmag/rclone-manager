@@ -1,4 +1,4 @@
-import { Directive, HostListener, inject } from '@angular/core';
+import { Directive, HostListener, inject, input } from '@angular/core';
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 
 /**
@@ -20,6 +20,7 @@ import { MatDialog, MatDialogRef } from '@angular/material/dialog';
   selector: '[appEscapeClose]',
 })
 export class EscapeCloseDirective {
+  readonly escapeCloseHandler = input<() => void>();
   private readonly dialogRef = inject(MatDialogRef<unknown>, { optional: true });
   private readonly dialog = inject(MatDialog, { optional: true });
 
@@ -32,6 +33,8 @@ export class EscapeCloseDirective {
         return;
       }
     }
-    this.dialogRef.close();
+    const handler = this.escapeCloseHandler();
+    if (handler) handler();
+    else this.dialogRef.close();
   }
 }

@@ -9,6 +9,25 @@ import {
 import { TemplateCategory } from '@app/types';
 
 describe('template-diff.utils', () => {
+  it('ignores legacy bisync resync flags while retaining the mode preference', () => {
+    const empty = { bisync: { '--ReSync': false, _config: { resync: null } } };
+    const values = { bisync: { ...empty.bisync, resyncMode: 'newer' } };
+    const options = { selectedCategories: ['bisync'] as const, strategy: 'overwrite' as const };
+
+    expect(nonEmptySections(empty)).toEqual({});
+    expect(computeTemplateDiff({}, empty).items).toEqual([]);
+    expect(filterTemplateValues(empty, options)).toEqual({});
+    expect(computeTemplateDiff({}, values).items.map(item => item.key)).toEqual(['resyncMode']);
+    expect(filterTemplateValues(values, options)).toEqual({ bisync: { resyncMode: 'newer' } });
+    expect(
+      buildTemplateProfile({ name: 'Two-way', values }, 'bisync', {}, 'drive')?.settings
+    ).toEqual({
+      bisyncConfigs: { 'Two-way': { app: {}, rclone: { resyncMode: 'newer' } } },
+    });
+    expect(values.bisync['--ReSync']).toBe(false);
+    expect(values.bisync._config).toEqual({ resync: null });
+  });
+
   describe('isValueEmpty', () => {
     it('should correctly identify empty and non-empty values', () => {
       expect(isValueEmpty(undefined)).toBe(true);

@@ -104,7 +104,9 @@ async fn run_in_background(
 
     let rest: Vec<ChainJob> = jobs.collect();
     crate::utils::spawn(async move {
-        if let Err(mut outcome) = follow(&app, &backend, first_id, rest).await {
+        if let Err(mut outcome) =
+            follow(&app, &backend, first_id, rest, execute_id.as_deref()).await
+        {
             if let Some(snapshot) = snapshot
                 && let Err(error) = snapshot.finish().await
             {
@@ -129,6 +131,7 @@ async fn follow(
     backend: &Backend,
     mut previous: u64,
     rest: Vec<ChainJob>,
+    execute_id: Option<&str>,
 ) -> Result<(), JobOutcome> {
     let cache = app.state::<BackendManager>().job_cache_for(&backend.name);
     let last = rest.len().saturating_sub(1);
@@ -140,6 +143,14 @@ async fn follow(
         previous = submit(app, backend, job, false)
             .await
             .map_err(|error| failure(Some(error)))?;
+        // Intermediate jobs can be stopped but must not complete the automation.
+        if index < last
+            && let Some(execution) = execute_id
+        {
+            app.state::<crate::rclone::state::automations::AutomationsCache>()
+                .bind_job_execution(&backend.name, execution, previous)
+                .await;
+        }
     }
     Ok(())
 }
@@ -195,7 +206,7 @@ mod tests {
                 .complete_job(1, false, error.map(str::to_string))
                 .await
                 .map(|_| ()),
-            JobStatus::Stopped => cache.stop_job(1).await,
+            JobStatus::Stopped => cache.stop_job(1, None).await,
             JobStatus::Running => Ok(()),
         }
         .unwrap();

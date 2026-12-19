@@ -1,19 +1,39 @@
-import { signal } from '@angular/core';
+import { BackendService } from 'src/app/services/infrastructure/system/backend.service';
+import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { Observable, of } from 'rxjs';
-import { TranslateService } from '@ngx-translate/core';
+import { BISYNC_TARGET_CHANGED } from '@app/types';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
+import { MatSelectHarness } from '@angular/material/select/testing';
+import { MatIconTestingModule } from '@angular/material/icon/testing';
+import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
 import { BackendTranslationService } from 'src/app/services/i18n/backend-translation.service';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WizardState } from './wizard.state';
 import { NavigationDispatcherService } from 'src/app/services/ui/navigation-dispatcher.service';
-import { WizardEnvironment, WizardService } from 'src/app/services/flow/wizard.service';
+import {
+  WizardEnvironment,
+  WizardPreviewError,
+  WizardService,
+} from 'src/app/services/flow/wizard.service';
 import { RemoteFacadeService } from 'src/app/services/facade/remote-facade.service';
 import { QuickRunService } from 'src/app/services/flow/quick-run.service';
-import { ModalService } from 'src/app/services/ui/modal.service';
+import { ChildWindowRef, ModalService } from 'src/app/services/ui/modal.service';
 import { IconService } from 'src/app/services/ui/icon.service';
 import { NotificationService } from 'src/app/services/ui/notification.service';
 import { NavigationHistoryService } from 'src/app/services/ui/navigation-history.service';
+import { WizardReviewStepComponent } from './steps/review-step.component';
+import { WizardModalComponent } from './wizard-modal.component';
+
+@Component({ template: '' })
+class CoverDialog {}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => (resolve = done));
+  return { promise, resolve };
+}
 
 const ENV: WizardEnvironment = {
   remotes: [
@@ -31,6 +51,15 @@ const ENV: WizardEnvironment = {
 
 describe('WizardState', () => {
   const close = vi.fn();
+  const nativeWindow = { label: 'dialog-wizard', listen: vi.fn(), close: vi.fn(), emit: vi.fn() };
+  const showError = vi.fn();
+  const activeBackend = signal('Local');
+  const activeConnectionRevision = signal('revision');
+  const backendConnections = [
+    { name: 'Local', connectionRevision: 'revision' },
+    { name: 'NAS', connectionRevision: 'nas-revision' },
+  ];
+  const backends = signal(backendConnections);
   const mountPluginMissing = signal(false);
   const mountPluginCheckSkipped = signal(false);
   const wizard = {
@@ -40,6 +69,8 @@ describe('WizardState', () => {
     folderSize: vi.fn(),
     localFolders: vi.fn(),
     defaultLocalPath: vi.fn(),
+    verifyBisyncPaths: vi.fn(),
+    localFolderExists: vi.fn(),
     presets: vi.fn(),
     network: vi.fn(),
     settings: vi.fn(),
@@ -71,17 +102,23 @@ describe('WizardState', () => {
   /** The history entries the wizard opened: what to call when the system takes one away, and how it gives one back. */
   let layers: { close: () => void; release: ReturnType<typeof vi.fn> }[] = [];
 
-  const create = async (data: unknown = null): Promise<WizardState> => {
+  type DialogRefStub = Pick<MatDialogRef<unknown>, 'close'> &
+    Partial<Pick<MatDialogRef<unknown>, 'afterClosed'>>;
+
+  const configure = (data: unknown, renderReview: boolean, dialogRef?: DialogRefStub): void => {
     TestBed.configureTestingModule({
+      imports: renderReview ? [WizardReviewStepComponent, MatIconTestingModule] : [],
       providers: [
-        {
-          provide: MatDialogRef,
-          useValue: { close, afterClosed: (): Observable<undefined> => of(undefined) },
-        },
+        { provide: WizardState, useFactory: (): WizardState => new WizardState() },
+        ...(dialogRef ? [{ provide: MatDialogRef, useValue: dialogRef }] : []),
         { provide: MAT_DIALOG_DATA, useValue: data },
         {
           provide: WizardService,
           useValue: { ...wizard, mountPluginMissing, mountPluginCheckSkipped },
+        },
+        {
+          provide: BackendService,
+          useValue: { activeBackend, activeConnectionRevision, backends },
         },
         { provide: RemoteFacadeService, useValue: { openRemoteInFiles } },
         {
@@ -107,7 +144,7 @@ describe('WizardState', () => {
           useValue: { translateBackendMessage: (e: unknown): string => `translated:${String(e)}` },
         },
         { provide: IconService, useValue: { getIconName: (n: string): string => n } },
-        { provide: NotificationService, useValue: { showError: vi.fn(), confirmModal } },
+        { provide: NotificationService, useValue: { showError, confirmModal } },
         {
           provide: NavigationHistoryService,
           useValue: {
@@ -118,17 +155,29 @@ describe('WizardState', () => {
             },
           },
         },
-        {
-          provide: TranslateService,
-          useValue: {
-            currentLang: (): string => 'en',
-            instant: (key: string, params?: Record<string, unknown>): string =>
-              params ? `${key}:${JSON.stringify(params)}` : key,
-          },
-        },
+        ...(renderReview
+          ? [provideTranslateService()]
+          : [
+              {
+                provide: TranslateService,
+                useValue: {
+                  currentLang: (): string => 'en',
+                  instant: (key: string, params?: Record<string, unknown>): string =>
+                    params ? `${key}:${JSON.stringify(params)}` : key,
+                },
+              },
+            ]),
       ],
     });
-    const component = TestBed.runInInjectionContext(() => new WizardState());
+  };
+
+  const create = async (
+    data: unknown = null,
+    renderReview = false,
+    dialogRef: DialogRefStub = { close, afterClosed: (): Observable<undefined> => of(undefined) }
+  ): Promise<WizardState> => {
+    configure(data, renderReview, dialogRef);
+    const component = TestBed.inject(WizardState);
     await component.load();
     return component;
   };
@@ -149,6 +198,13 @@ describe('WizardState', () => {
     mountPluginMissing.set(false);
     mountPluginCheckSkipped.set(false);
     close.mockReset();
+    nativeWindow.close.mockReset();
+    nativeWindow.listen.mockReset();
+    nativeWindow.emit.mockReset().mockResolvedValue(undefined);
+    showError.mockReset();
+    activeBackend.set('Local');
+    activeConnectionRevision.set('revision');
+    backends.set(backendConnections);
     openRemoteInFiles.mockReset();
     openQuickRunEditor.mockReset();
     openRemoteConfig.mockReset();
@@ -167,6 +223,8 @@ describe('WizardState', () => {
     wizard.folderSize.mockResolvedValue(10);
     wizard.localFolders.mockResolvedValue(['Documents', 'Notes']);
     wizard.defaultLocalPath.mockResolvedValue('/home/me/drive');
+    wizard.verifyBisyncPaths.mockResolvedValue(true);
+    wizard.localFolderExists.mockResolvedValue(true);
     wizard.presets.mockReturnValue({ vfs: { vfs_cache_mode: 'full' }, mount: {} });
     wizard.settings.mockResolvedValue({
       afterRemote: true,
@@ -1032,13 +1090,956 @@ describe('WizardState', () => {
     expect(component.previewDeleted()).toBeNull();
   });
 
-  it('cancels a running preview', async () => {
+  it('cancels an in-flight preview when the initial mode changes and waits for cleanup', async () => {
     const component = await create();
-    component.preview.set({ state: 'running', executeId: 'exec-1' });
-    await component.cancelPreview();
+    component.chooseGoal('devices');
+    await settle();
+    component.chooseHomeFolder('Notes');
+    toReview(component);
+    await settle();
+    let finishPreview!: (result: null) => void;
+    wizard.preview.mockReturnValue(new Promise<null>(resolve => (finishPreview = resolve)));
+    const running = component.runPreview();
+
+    expect(wizard.preview.mock.calls[0][3].resync).toMatchObject({
+      mode: 'path1',
+      dryRun: true,
+      backendName: 'Local',
+    });
+    component.setInitialResyncMode('newer');
+    expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+    expect(component.preview().state).toBe('cancelling');
+    await component.runPreview();
+    await component.apply();
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
+    expect(wizard.apply).not.toHaveBeenCalled();
+    finishPreview(null);
+    await running;
     expect(component.preview().state).toBe('idle');
-    expect(wizard.cancel).toHaveBeenCalledWith('exec-1');
+    expect(component.previewResult()).toBeNull();
+    expect(component.initialResyncMode()).toBe('newer');
   });
+
+  it.each(['remote', 'where', 'goal', 'start over'])(
+    'resets the resync mode after returning to %s',
+    async route => {
+      const component = await create();
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      toReview(component);
+      component.setInitialResyncMode('newer');
+
+      if (route === 'remote') component.selectRemote('onedrive');
+      if (route === 'where') {
+        component.back();
+        component.back();
+        expect(component.step()).toBe('where');
+      }
+      if (route === 'goal') component.chooseGoal('download');
+      if (route === 'start over') component.startOver();
+      expect(component.initialResyncMode()).toBe('path1');
+    }
+  );
+
+  it.each(['back', 'backend', 'close'])(
+    'cancels preview and ignores its late result on %s',
+    async action => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      let finish!: (result: { groups: [] }) => void;
+      wizard.preview.mockReturnValue(new Promise(resolve => (finish = resolve)));
+      const running = component.runPreview();
+
+      if (action === 'back') component.back();
+      if (action === 'backend') {
+        activeBackend.set('NAS');
+        TestBed.tick();
+        expect(component.reviewTargetChanged()).toBe(true);
+      }
+      let closing: Promise<void> | undefined;
+      if (action === 'close') {
+        closing = component.close();
+        expect(close).not.toHaveBeenCalled();
+      }
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      finish({ groups: [] });
+      await running;
+      expect(component.previewResult()).toBeNull();
+      if (closing) {
+        await closing;
+        expect(close).toHaveBeenCalledTimes(1);
+      }
+      if (action === 'backend') {
+        await component.runPreview();
+        await component.apply();
+        expect(wizard.preview).toHaveBeenCalledTimes(1);
+        expect(wizard.apply).not.toHaveBeenCalled();
+
+        component.back();
+        expect(component.step()).not.toBe('review');
+        if (component.step() === 'when') component.toReview();
+        else toReview(component);
+        expect(component.step()).toBe('review');
+        expect(component.reviewBackend()).toBe('NAS');
+        expect(component.reviewTargetChanged()).toBe(false);
+      }
+    }
+  );
+
+  it.each(['save', 'start'] as const)(
+    'allows native window destruction only after a preview delayed at %s is cleaned up',
+    async delay => {
+      const unlisten = vi.fn();
+      nativeWindow.listen.mockResolvedValue(unlisten);
+      const ref = new ChildWindowRef(nativeWindow);
+      await ref.interceptNativeClose();
+      const component = await create(null, false, ref);
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+
+      const saved = deferred<{ id: string }>();
+      const started = deferred<{ jobId: number; executeId: string }>();
+      const stopped = deferred<boolean>();
+      const removed = deferred<boolean>();
+      const quickRuns = {
+        save: vi.fn().mockReturnValue(saved.promise),
+        start: vi.fn().mockReturnValue(started.promise),
+        stop: vi.fn().mockReturnValue(stopped.promise),
+        remove: vi.fn().mockReturnValue(removed.promise),
+      };
+      wizard.preview.mockImplementation(
+        WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+      );
+      const running = component.runPreview();
+      if (delay === 'start') {
+        saved.resolve({ id: 'temporary' });
+        await vi.waitFor(() => expect(quickRuns.start).toHaveBeenCalledTimes(1));
+      }
+
+      expect(nativeWindow.listen).toHaveBeenCalledWith(
+        'tauri://close-requested',
+        expect.any(Function)
+      );
+      nativeWindow.listen.mock.calls[0][1]();
+      expect(unlisten).not.toHaveBeenCalled();
+      expect(nativeWindow.close).not.toHaveBeenCalled();
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+
+      if (delay === 'save') {
+        saved.resolve({ id: 'temporary' });
+      } else {
+        const { executeId } = quickRuns.start.mock.calls[0][2];
+        started.resolve({ jobId: 7, executeId });
+        await vi.waitFor(() =>
+          expect(quickRuns.stop).toHaveBeenCalledExactlyOnceWith('temporary', {
+            backendName: 'Local',
+            jobId: 7,
+            executeId,
+            waitForCompletion: true,
+          })
+        );
+        expect(quickRuns.remove).not.toHaveBeenCalled();
+        expect(nativeWindow.close).not.toHaveBeenCalled();
+        stopped.resolve(true);
+      }
+
+      await vi.waitFor(() =>
+        expect(quickRuns.remove).toHaveBeenCalledExactlyOnceWith(
+          'temporary',
+          'Local',
+          quickRuns.save.mock.calls[0][3]
+        )
+      );
+      expect(nativeWindow.close).not.toHaveBeenCalled();
+      removed.resolve(true);
+      await running;
+      await vi.waitFor(() => expect(nativeWindow.close).toHaveBeenCalledOnce());
+      expect(unlisten).toHaveBeenCalledBefore(nativeWindow.close);
+      if (delay === 'save') expect(quickRuns.start).not.toHaveBeenCalled();
+      expect(component.previewResult()).toBeNull();
+    }
+  );
+
+  it.each([true, false])(
+    'waits for preview cleanup before Escape closes the Material dialog (stop succeeds: %s)',
+    async stopSucceeds => {
+      configure(null, true);
+      TestBed.configureTestingModule({ imports: [WizardModalComponent, CoverDialog] });
+      const dialog = TestBed.inject(MatDialog);
+      const config = { disableClose: true, enterAnimationDuration: 0, exitAnimationDuration: 0 };
+      const ref = dialog.open(WizardModalComponent, config);
+      const state = ref.componentRef?.injector.get(WizardState);
+      if (!state) throw new Error('Wizard state was not created');
+      TestBed.tick();
+      await settle();
+      state.chooseGoal('download');
+      await settle();
+      toReview(state);
+      TestBed.tick();
+
+      const started = deferred<{ jobId: number; executeId: string }>();
+      const stopped = deferred<boolean>();
+      const removed = deferred<boolean>();
+      const recovered = deferred<boolean>();
+      const quickRuns = {
+        save: vi.fn().mockResolvedValue({ id: 'temporary' }),
+        start: vi.fn().mockReturnValue(started.promise),
+        stop: vi.fn().mockReturnValue(stopped.promise),
+        remove: vi.fn().mockReturnValue(removed.promise),
+        recoverPreview: vi.fn().mockReturnValue(recovered.promise),
+      };
+      wizard.preview.mockImplementation(
+        WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+      );
+      const running = state.runPreview();
+      await vi.waitFor(() => expect(quickRuns.start).toHaveBeenCalledOnce());
+
+      const escape = (): void => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      };
+      const cover = dialog.open(CoverDialog, config);
+      TestBed.tick();
+      escape();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
+      cover.close();
+      await vi.waitFor(() => expect(dialog.openDialogs).toEqual([ref]));
+
+      escape();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      expect(dialog.openDialogs).toContain(ref);
+      const preview = quickRuns.start.mock.calls[0][2];
+      started.resolve({ jobId: 7, executeId: preview.executeId });
+      await vi.waitFor(() =>
+        expect(quickRuns.stop).toHaveBeenCalledExactlyOnceWith('temporary', {
+          ...preview,
+          jobId: 7,
+          waitForCompletion: true,
+        })
+      );
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+      expect(dialog.openDialogs).toContain(ref);
+      stopped.resolve(stopSucceeds);
+
+      if (stopSucceeds) {
+        await vi.waitFor(() =>
+          expect(quickRuns.remove).toHaveBeenCalledExactlyOnceWith('temporary', 'Local', preview)
+        );
+        expect(dialog.openDialogs).toContain(ref);
+        removed.resolve(true);
+      } else {
+        await vi.waitFor(() =>
+          expect(quickRuns.recoverPreview).toHaveBeenCalledExactlyOnceWith('temporary', preview)
+        );
+        expect(dialog.openDialogs).toContain(ref);
+        await state.apply();
+        expect(wizard.apply).not.toHaveBeenCalled();
+        expect(showError).not.toHaveBeenCalled();
+        expect(quickRuns.remove).not.toHaveBeenCalled();
+        recovered.resolve(false);
+      }
+
+      await running;
+      await vi.waitFor(() => expect(dialog.openDialogs).not.toContain(ref));
+      if (!stopSucceeds) {
+        expect(showError).toHaveBeenCalledExactlyOnceWith(
+          'modals.bisyncResync.previewCancelFailed'
+        );
+        expect(state.previewBlocksStart()).toBe(true);
+        expect(wizard.apply).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    'requires a fresh bisync target after a connection change on Review (same name: %s)',
+    async sameName => {
+      const component = await create();
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      component.setRemotePath('old-folder');
+      toReview(component);
+      await settle();
+      component.setInitialResyncMode('path2');
+
+      const pending = deferred<{ groups: [] }>();
+      wizard.preview.mockImplementationOnce((_input, _name, onStarted) => {
+        onStarted('preview-exec');
+        return pending.promise;
+      });
+      const running = component.runPreview();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
+
+      wizard.loadEnvironment.mockResolvedValueOnce({
+        ...ENV,
+        remotes: [{ name: 'drive', type: 'webdav' }],
+        home: '/nas',
+      });
+      const backendName = sameName ? 'Local' : 'NAS';
+      activeBackend.set(backendName);
+      activeConnectionRevision.set('changed');
+      TestBed.tick();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      expect(component.initialResyncMode()).toBe('path1');
+      expect(component.reviewTargetChanged()).toBe(true);
+      await component.runPreview();
+      await component.apply();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      pending.resolve({ groups: [] });
+      await running;
+      expect(component.previewResult()).toBeNull();
+
+      component.back();
+      expect(component.step()).toBe('when');
+      component.toReview();
+      expect(component.step()).toBe('where');
+      TestBed.tick();
+      await settle();
+      expect(wizard.loadEnvironment).toHaveBeenCalledTimes(2);
+      expect(component.remoteType()).toBe('webdav');
+      expect(component.localPath()).toBe('');
+      expect(component.remotePath()).toBe('');
+      expect(component.whereValid()).toBe(false);
+      toReview(component);
+      expect(component.step()).toBe('where');
+
+      component.setLocalPath('/nas/folder');
+      component.setRemotePath('new-folder');
+      wizard.verifyBisyncPaths.mockResolvedValueOnce(false);
+      await component.afterWhere();
+      expect(component.step()).toBe('where');
+
+      wizard.verifyBisyncPaths.mockResolvedValueOnce(true);
+      await component.afterWhere();
+      expect(wizard.verifyBisyncPaths).toHaveBeenLastCalledWith(
+        'drive',
+        '/nas/folder',
+        'new-folder'
+      );
+      expect(component.step()).toBe('when');
+      component.toReview();
+      expect(component.step()).toBe('review');
+      expect(component.reviewTargetChanged()).toBe(false);
+      await component.apply();
+      expect(wizard.apply).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          resync: expect.objectContaining({
+            backendName,
+            backendRevision: 'changed',
+            path1: '/nas/folder',
+            path2: 'drive:new-folder',
+            mode: 'path1',
+          }),
+        })
+      );
+    }
+  );
+
+  it('closes after preview start and recovery time out while keeping Apply blocked', async () => {
+    const component = await create();
+    component.chooseGoal('download');
+    await settle();
+    toReview(component);
+    const quickRuns = {
+      save: vi.fn().mockResolvedValue({ id: 'temporary' }),
+      start: vi
+        .fn()
+        .mockImplementation(
+          () =>
+            new Promise((_, reject) => setTimeout(() => reject(new Error('start timeout')), 10_000))
+        ),
+      remove: vi.fn(),
+      recoverPreview: vi
+        .fn()
+        .mockImplementation(
+          () => new Promise<boolean>(resolve => setTimeout(() => resolve(false), 10_000))
+        ),
+    };
+    wizard.preview.mockImplementation(
+      WizardService.prototype.preview.bind({ quickRuns, backend: { activeBackend } })
+    );
+    vi.useFakeTimers();
+    try {
+      const running = component.runPreview();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(quickRuns.start).toHaveBeenCalledOnce();
+      const closing = component.close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(quickRuns.recoverPreview).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      await component.apply();
+      expect(wizard.apply).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await Promise.all([running, closing]);
+      expect(quickRuns.remove).not.toHaveBeenCalled();
+      expect(component.preview()).toMatchObject({ state: 'failed' });
+      expect(component.previewBlocksStart()).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['previewCancelFailed', 'previewCleanupFailed'] as const)(
+    'allows recovery after %s and waits for it before starting again',
+    async key => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      let rejectPreview!: (error: Error) => void;
+      let finishRecovery!: () => void;
+      const recover = vi.fn(() => new Promise<void>(resolve => (finishRecovery = resolve)));
+      wizard.preview
+        .mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)))
+        .mockResolvedValue(null);
+      const running = component.runPreview();
+      if (key === 'previewCancelFailed') component.back();
+      const message = `modals.bisyncResync.${key}` as const;
+      rejectPreview(new WizardPreviewError(message, recover));
+      await running;
+      if (key === 'previewCancelFailed') {
+        expect(showError).toHaveBeenCalledExactlyOnceWith(message);
+        component.toReview();
+      } else {
+        expect(showError).not.toHaveBeenCalled();
+      }
+      expect(component.previewBlocksStart()).toBe(true);
+      const recovering = component.recoverPreview();
+      component.acknowledgePreviewFailure();
+      await component.runPreview();
+      await component.apply();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      finishRecovery();
+      await recovering;
+      expect(component.preview()).toEqual({ state: 'idle' });
+      await component.runPreview();
+      expect(wizard.preview).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each([false, true])(
+    'stays blocked while an identified preview may still be running (job can be checked: %s)',
+    async canRetry => {
+      const component = await create();
+      component.chooseGoal('download');
+      await settle();
+      toReview(component);
+      const recover = vi.fn();
+      const error = new WizardPreviewError(
+        'modals.bisyncResync.previewCancelFailed',
+        canRetry ? recover : undefined,
+        canRetry
+      );
+      recover.mockRejectedValue(error);
+      let rejectPreview!: (error: Error) => void;
+      wizard.preview
+        .mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)))
+        .mockResolvedValue(null);
+
+      const running = component.runPreview();
+      const cancelling = component.cancelPreview();
+      expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(true);
+      rejectPreview(error);
+      await cancelling;
+      await running;
+      if (canRetry) await component.recoverPreview();
+      expect(component.previewBlocksStart()).toBe(true);
+      expect(component.preview()).toEqual({ state: 'failed', error });
+
+      component.acknowledgePreviewFailure();
+      if (canRetry) {
+        expect(component.previewBlocksStart()).toBe(true);
+        await component.runPreview();
+        await component.apply();
+        expect(wizard.preview).toHaveBeenCalledTimes(1);
+        expect(wizard.apply).not.toHaveBeenCalled();
+        recover.mockResolvedValue(undefined);
+        await component.recoverPreview();
+      }
+      expect(component.preview()).toEqual({ state: 'idle' });
+      expect(component.previewBlocksStart()).toBe(false);
+      expect(wizard.apply).not.toHaveBeenCalled();
+      expect(wizard.preview).toHaveBeenCalledTimes(1);
+      await component.runPreview();
+      expect(wizard.preview).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('blocks Preview and Apply after losing the start response without cancelling', async () => {
+    const component = await create();
+    component.chooseGoal('download');
+    await settle();
+    toReview(component);
+    const recover = vi.fn().mockResolvedValue(undefined);
+    let rejectPreview!: (error: Error) => void;
+    wizard.preview.mockReturnValueOnce(new Promise((_, reject) => (rejectPreview = reject)));
+    const running = component.runPreview();
+    expect(wizard.preview.mock.calls[0][3].signal.aborted).toBe(false);
+    rejectPreview(new WizardPreviewError('modals.bisyncResync.previewCancelFailed', recover, true));
+    await running;
+
+    component.acknowledgePreviewFailure();
+    await component.runPreview();
+    await component.apply();
+    expect(component.previewBlocksStart()).toBe(true);
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
+    expect(wizard.apply).not.toHaveBeenCalled();
+
+    await component.recoverPreview();
+    expect(component.preview()).toEqual({ state: 'idle' });
+    expect(component.previewBlocksStart()).toBe(false);
+  });
+
+  it('shows the initial Resync warning on Review and forwards the selected mode', async () => {
+    const state = await create(null, true);
+    const translate = TestBed.inject(TranslateService);
+    const warning =
+      'Resync can overwrite existing file versions and bypasses normal bisync conflict handling.';
+    translate.setTranslation('en-US', { modals: { bisyncResync: { warning } } });
+    translate.use('en-US');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+
+    const fixture = TestBed.createComponent(WizardReviewStepComponent);
+    fixture.detectChanges();
+    const review = fixture.nativeElement as HTMLElement;
+    expect(review.textContent).toContain(warning);
+    expect(wizard.apply).not.toHaveBeenCalled();
+
+    const select = await TestbedHarnessEnvironment.loader(fixture).getHarness(MatSelectHarness);
+    await select.clickOptions({ text: 'modals.bisyncResync.modes.newer' });
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operationType: 'bisync' }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({ resync: expect.objectContaining({ mode: 'newer' }) })
+    );
+  });
+
+  it('passes the confirmed Review mode and paths to the first live bisync', async () => {
+    const component = await create();
+    component.chooseGoal('devices');
+    await settle();
+    component.chooseHomeFolder('Notes');
+    toReview(component);
+    component.setInitialResyncMode('larger');
+    wizard.apply.mockResolvedValue(null);
+    await component.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        config: expect.objectContaining({
+          rclone: { path1: '/home/me/Notes', path2: 'drive:Notes' },
+        }),
+      }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({
+        resync: {
+          backendName: 'Local',
+          backendRevision: 'revision',
+          path1: '/home/me/Notes',
+          path2: 'drive:Notes',
+          dryRun: false,
+          mode: 'larger',
+        },
+      })
+    );
+  });
+
+  it('disables initial bisync preview with an explanation when the local folder does not exist yet, while keeping Apply available', async () => {
+    wizard.localFolderExists.mockResolvedValue(false);
+    const state = await create(null, true);
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('NewFolder');
+    toReview(state);
+    await settle();
+
+    expect(wizard.localFolderExists).toHaveBeenCalledWith('/home/me/NewFolder');
+    expect(state.previewLocalStatus()).toBe('missing');
+
+    const fixture = TestBed.createComponent(WizardReviewStepComponent);
+    fixture.detectChanges();
+    const review = fixture.nativeElement as HTMLElement;
+    expect(review.textContent).toContain('modals.wizard.preview.bisyncMissingLocal');
+    const previewButton = Array.from(review.querySelectorAll('button')).find(button =>
+      button.textContent?.includes('modals.wizard.preview.run')
+    );
+    expect(previewButton?.disabled).toBe(true);
+
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    wizard.apply.mockResolvedValue({
+      destination: 'quick_run',
+      quickRun: { id: 'qr-1', name: 'Drive' },
+      firstRunDone: true,
+      execution: null,
+    });
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ operationType: 'bisync' }),
+      expect.objectContaining({ firstRunResync: true }),
+      expect.objectContaining({
+        resync: expect.objectContaining({ path1: '/home/me/NewFolder', mode: 'path1' }),
+      })
+    );
+  });
+
+  it('ignores a stale local-folder preview check when returning to Review with an existing folder', async () => {
+    const firstCheck = deferred<boolean | null>();
+    const secondCheck = deferred<boolean | null>();
+    wizard.localFolderExists
+      .mockReturnValueOnce(firstCheck.promise)
+      .mockReturnValueOnce(secondCheck.promise);
+
+    const state = await create();
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    expect(state.previewLocalStatus()).toBe('checking');
+
+    // Preview is blocked while the existence check is still running.
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    // Go back and re-enter Review to trigger a newer check for the same folder.
+    state.back();
+    state.toReview();
+    secondCheck.resolve(true);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('ready');
+
+    // The stale response from the earlier check must not flip status back to missing.
+    firstCheck.resolve(false);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('ready');
+
+    wizard.preview.mockResolvedValue({
+      counts: { transfers: 1, bytes: 10, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+    });
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an existing directory for preview and rechecks it after a failed Apply', async () => {
+    wizard.localFolderExists.mockResolvedValueOnce(null).mockResolvedValueOnce(true);
+    const state = await create(null, true);
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    expect(state.previewLocalStatus()).toBe('unavailable');
+    await state.runPreview();
+    expect(wizard.preview).not.toHaveBeenCalled();
+
+    wizard.apply.mockRejectedValueOnce(new Error('Saving failed'));
+    await state.apply();
+    await settle();
+    expect(state.step()).toBe('review');
+    expect(wizard.localFolderExists).toHaveBeenCalledTimes(2);
+    expect(state.previewLocalStatus()).toBe('ready');
+    wizard.preview.mockResolvedValueOnce(null);
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledOnce();
+  });
+
+  it('passes a successful profile preview snapshot to Apply and clears it on target change', async () => {
+    const state = await create(null, true);
+    state.destination.set('profile');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    wizard.preview.mockResolvedValueOnce({
+      counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+      fileLevel: false,
+      profileSnapshotId: 'snapshot',
+    });
+    await state.runPreview();
+    expect(wizard.preview).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ destination: 'profile' })
+    );
+    wizard.apply.mockRejectedValueOnce(new Error(BISYNC_TARGET_CHANGED));
+    await state.apply();
+    expect(wizard.apply).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ profileSnapshotId: 'snapshot' })
+    );
+    expect(state.previewResult()).toBeNull();
+    expect(state.step()).toBe('review');
+    expect(state.saveUnconfirmed()).toBe(false);
+  });
+
+  it.each(['profile', 'quick_run'] as const)(
+    'blocks Review actions while the initial %s destination is loading',
+    async destination => {
+      const settings = deferred<{
+        afterRemote: boolean;
+        setting: typeof destination;
+        destination: typeof destination;
+        showMascot: boolean;
+      }>();
+      wizard.settings.mockReturnValueOnce(settings.promise);
+      const state = await create();
+      state.destination.set(destination === 'profile' ? 'quick_run' : 'profile');
+      state.init();
+      await settle();
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      await settle();
+      expect(state.step()).toBe('review');
+      await state.runPreview();
+      await state.apply();
+      expect(wizard.preview).not.toHaveBeenCalled();
+      expect(wizard.apply).not.toHaveBeenCalled();
+
+      settings.resolve({ afterRemote: true, setting: destination, destination, showMascot: false });
+      await settle();
+      expect(state.destination()).toBe(destination);
+      expect(state.destinationPending()).toBe(false);
+    }
+  );
+
+  it.each(['profile', 'quick_run'] as const)(
+    'discards both pending and completed previews when switching away from %s',
+    async initial => {
+      const state = await create();
+      state.destination.set(initial);
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      await settle();
+
+      const preview = {
+        counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+        groups: [],
+        matched: 0,
+        fileLevel: false,
+        ...(initial === 'profile' ? { profileSnapshotId: 'old-snapshot' } : {}),
+      };
+      wizard.preview.mockResolvedValueOnce(preview);
+      await state.runPreview();
+      expect(state.previewResult()).toEqual(preview);
+
+      const next = initial === 'profile' ? 'quick_run' : 'profile';
+      const save = deferred<void>();
+      const resolve = deferred<typeof next>();
+      wizard.saveDestination.mockReturnValueOnce(save.promise);
+      wizard.resolveDestination.mockReturnValueOnce(resolve.promise);
+      const changing = state.setDestinationSetting(next);
+      await state.runPreview();
+      await state.apply();
+      save.resolve();
+      await settle();
+      await state.apply();
+      expect(wizard.preview).toHaveBeenCalledOnce();
+      expect(wizard.apply).not.toHaveBeenCalled();
+      resolve.resolve(next);
+      await changing;
+      expect(state.previewResult()).toBeNull();
+
+      const late = deferred<typeof preview>();
+      wizard.preview.mockReturnValueOnce(late.promise);
+      const running = state.runPreview();
+      await settle();
+      wizard.resolveDestination.mockResolvedValueOnce(initial);
+      await state.setDestinationSetting(initial);
+      const options = wizard.preview.mock.calls[1][3];
+      expect(options.signal.aborted).toBe(true);
+      await state.apply();
+      expect(wizard.apply).not.toHaveBeenCalled();
+      late.resolve(preview);
+      await running;
+      expect(state.previewResult()).toBeNull();
+    }
+  );
+
+  it('unlocks Review after the backend rules out a save with a stale snapshot', async () => {
+    const state = await create();
+    state.destination.set('profile');
+    state.chooseGoal('devices');
+    await settle();
+    state.chooseHomeFolder('Notes');
+    toReview(state);
+    await settle();
+    const preview = {
+      counts: { transfers: 0, bytes: 0, deletes: 0, errors: 0 },
+      groups: [],
+      matched: 0,
+      fileLevel: false,
+      profileSnapshotId: 'stale',
+    };
+    wizard.preview
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, profileSnapshotId: 'fresh' });
+    await state.runPreview();
+    wizard.apply
+      .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = true;
+        throw new Error('Lost save response');
+      })
+      .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = false;
+        throw new Error(BISYNC_TARGET_CHANGED);
+      })
+      .mockResolvedValueOnce({ destination: 'profile', name: 'Notes', execution: null });
+    await state.apply();
+    expect(state.saveUnconfirmed()).toBe(true);
+    await state.apply();
+    expect(state.saveUnconfirmed()).toBe(false);
+    expect(state.previewResult()).toBeNull();
+    await settle();
+    await state.runPreview();
+    expect(state.previewResult()?.profileSnapshotId).toBe('fresh');
+    await state.apply();
+    const [, , retry] = wizard.apply.mock.calls[1];
+    const [, , confirmed] = wizard.apply.mock.calls[2];
+    expect(retry.profileSnapshotId).toBe('stale');
+    expect(confirmed.profileSnapshotId).toBe('fresh');
+    expect(confirmed.saveAttempt.id).not.toBe(retry.saveAttempt.id);
+  });
+
+  it.each(['profile', 'quick_run'] as const)(
+    'locks the schedule on Review while the %s save is unconfirmed',
+    async destination => {
+      const component = await create(null, true);
+      component.destination.set(destination);
+      component.chooseGoal('devices');
+      await settle();
+      component.chooseHomeFolder('Notes');
+      toReview(component);
+      expect(component.scheduleWatch()).toBe(true);
+      expect(component.scheduleCronOn()).toBe(true);
+      wizard.apply
+        .mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+          saveAttempt.unconfirmed = true;
+          throw new Error('Lost save response');
+        })
+        .mockResolvedValueOnce({
+          destination,
+          name: 'Drive',
+          firstRunDone: false,
+          execution: null,
+        });
+
+      await component.apply();
+      expect(component.saveUnconfirmed()).toBe(true);
+      expect(component.step()).toBe('review');
+      component.back();
+      expect(component.step()).toBe('review');
+      component.toggleSettings();
+      expect(component.settingsOpen()).toBe(false);
+      await component.setDestinationSetting(destination === 'profile' ? 'quick_run' : 'profile');
+      expect(component.destination()).toBe(destination);
+      await component.openAdvanced();
+      expect(openQuickRunEditor).not.toHaveBeenCalled();
+      expect(openRemoteConfig).not.toHaveBeenCalled();
+
+      const fixture = TestBed.createComponent(WizardReviewStepComponent);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('modals.wizard.saveUnconfirmed');
+      expect(fixture.nativeElement.querySelector('app-bisync-resync-mode')).toBeNull();
+
+      const [input, , { saveAttempt }] = wizard.apply.mock.calls[0];
+      expect(saveAttempt.id).toMatch(/^wizard-save-/);
+      await component.apply();
+      expect(wizard.apply.mock.calls[1][0]).toBe(input);
+      expect(wizard.apply.mock.calls[1][2]).toMatchObject({ destination, saveAttempt });
+      expect(component.saveUnconfirmed()).toBe(false);
+      expect(component.doneKey()).toBe('twoWayFailed');
+    }
+  );
+
+  it.each(['profile', 'quick_run'] as const)(
+    'can finish recovery after the original connection changes during an unconfirmed %s save',
+    async destination => {
+      configure(null, true);
+      TestBed.configureTestingModule({ imports: [WizardModalComponent] });
+      const dialog = TestBed.inject(MatDialog);
+      const ref = dialog.open(WizardModalComponent, {
+        disableClose: true,
+        enterAnimationDuration: 0,
+        exitAnimationDuration: 0,
+      });
+      const view = ref.componentRef;
+      if (!view) throw new Error('Wizard dialog was not created');
+      const state = view.injector.get(WizardState);
+      const modal = view.location.nativeElement as HTMLElement;
+      TestBed.tick();
+      await settle();
+      state.destination.set(destination);
+      state.chooseGoal('devices');
+      await settle();
+      state.chooseHomeFolder('Notes');
+      toReview(state);
+      wizard.apply.mockImplementationOnce(async (_input, _plan, { saveAttempt }) => {
+        saveAttempt.unconfirmed = true;
+        throw new Error('Lost save response');
+      });
+      await state.apply();
+      expect(wizard.apply.mock.calls[0][2].destination).toBe(destination);
+
+      activeBackend.set('NAS');
+      activeConnectionRevision.set('nas-revision');
+      TestBed.tick();
+      expect(state.saveUnconfirmed()).toBe(true);
+      expect(state.saveRecoveryUnavailable()).toBe(false);
+      expect(modal.querySelector<HTMLButtonElement>('footer button:last-child')?.disabled).toBe(
+        true
+      );
+
+      backends.update(list =>
+        list.map(backend =>
+          backend.name === 'Local' ? { ...backend, connectionRevision: 'changed' } : backend
+        )
+      );
+      TestBed.tick();
+      expect(state.saveRecoveryUnavailable()).toBe(true);
+      expect(modal.textContent).toContain('modals.wizard.saveRecoveryUnavailable');
+      expect(modal.textContent).not.toContain('backendErrors.operations.bisyncTargetChanged');
+
+      activeBackend.set('Local');
+      activeConnectionRevision.set('changed');
+      TestBed.tick();
+      await state.apply();
+      expect(wizard.apply).toHaveBeenCalledOnce();
+      expect(state.workingExecuteId()).toBeNull();
+      expect(state.result()).toBeNull();
+
+      const footer = modal.querySelectorAll<HTMLButtonElement>('footer button');
+      expect(footer).toHaveLength(1);
+      expect(footer[0].textContent).toContain('common.close');
+      footer[0].click();
+      await vi.waitFor(() => expect(dialog.openDialogs).not.toContain(ref));
+      expect(wizard.apply).toHaveBeenCalledOnce();
+    }
+  );
 
   it('sets the mount up, turns on start with the system and lands on done', async () => {
     const component = await create();
@@ -1058,7 +2059,7 @@ describe('WizardState', () => {
     expect(wizard.apply).toHaveBeenCalledWith(
       expect.objectContaining({ operationType: 'mount' }),
       expect.objectContaining({ flow: 'stream' }),
-      expect.objectContaining({ startOnLogin: true })
+      expect.objectContaining({ startOnLogin: true, resync: undefined })
     );
     expect(component.step()).toBe('done');
     expect(component.doneKey()).toBe('stream');
@@ -1227,6 +2228,7 @@ describe('WizardState', () => {
     const component = await create();
     component.chooseGoal('devices');
     await settle();
+    component.chooseHomeFolder('Notes');
     toReview(component);
     wizard.apply.mockResolvedValue({
       destination: 'quick_run',
@@ -1247,6 +2249,7 @@ describe('WizardState', () => {
       execution: { executeId: 'exec-1' },
       firstRunDone: true,
     });
+    component.step.set('review');
     await component.apply();
     expect(component.failureReason()).toBeNull();
   });
@@ -1537,7 +2540,7 @@ describe('WizardState', () => {
           initialRemoteName: 'drive',
           cloneData: expect.objectContaining({
             config: expect.objectContaining({
-              rclone: { path1: '/home/me/Notes', path2: 'drive:Notes', resync: true },
+              rclone: { path1: '/home/me/Notes', path2: 'drive:Notes' },
             }),
           }),
         })

@@ -9,6 +9,7 @@ export type RuntimeStatus =
 
 export interface BackendInfo {
   name: string;
+  connectionRevision: string;
   isLocal: boolean;
   /** Runs inside the app through librclone: it has no address, API login or config path. */
   isInProcess: boolean;

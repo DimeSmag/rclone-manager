@@ -114,6 +114,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile_and_quick_run_payloads_reject_invalid_one_time_resync_objects() {
+        let app = AppHandle::default();
+        for invalid in [
+            json!({"mode": "path1"}),
+            json!({"backendName":"Local", "path1":"/a", "path2":"drive:a", "dryRun":false}),
+            json!({"backendName":"Local", "backendRevision":"revision", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode":"none"}),
+            json!({"backendName":"Local", "backendRevision":"revision", "path1":"/a", "path2":"drive:a", "dryRun":false, "mode": null}),
+        ] {
+            let with_profile = json!({
+                "transferType": "bisync",
+                "params": {"remoteName":"drive", "profileName":"Daily", "resync":invalid}
+            });
+            let with_quick_run = json!({"quickRunId": "preset", "resync": invalid});
+            for (command, payload) in [
+                ("start_profile_batch", with_profile),
+                ("start_quick_run", with_quick_run),
+            ] {
+                let error = bridge_dispatch(&app, command, payload).await.unwrap_err();
+                assert!(
+                    error.as_str().is_some_and(|message| {
+                        message.contains("missing field")
+                            || message.contains("unknown variant")
+                            || message.contains("invalid type")
+                    }),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_and_quick_run_dispatch_accept_optional_resync_and_mode() {
+        use crate::rclone::backend::BackendManager;
+        use crate::services::settings::{AppSettingsManager, schema::AppSettings};
+
+        let directory = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("resync-dispatch", "1.0.0")
+                .with_config_dir(directory.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("quick_runs"))
+                .build()
+                .unwrap();
+        let app = AppHandle::default();
+        app.manage(settings);
+        app.manage(BackendManager::new());
+
+        for resync in [
+            None,
+            Some(json!(null)),
+            Some(json!({
+                "backendName": "Local", "backendRevision": "revision", "path1": "/a", "path2": "drive:a", "dryRun": false
+            })),
+            Some(json!({
+                "backendName": "Local", "backendRevision": "revision", "path1": "/a", "path2": "drive:a", "dryRun": true,
+                "mode": "newer"
+            })),
+        ] {
+            let mut profile = json!({"remoteName": "drive", "profileName": "Daily"});
+            let mut quick_run = json!({"quickRunId": "missing"});
+            if let Some(resync) = resync {
+                profile["resync"] = resync.clone();
+                quick_run["resync"] = resync;
+            }
+            for (command, payload, expected) in [
+                (
+                    "start_profile_batch",
+                    json!({"transferType": "bisync", "params": profile}),
+                    "settings not found",
+                ),
+                (
+                    "start_quick_run",
+                    quick_run,
+                    "backendErrors.automation.quickRunNotFound",
+                ),
+            ] {
+                let error = bridge_dispatch(&app, command, payload).await.unwrap_err();
+                assert!(error.as_str().unwrap().contains(expected), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_exit_dispatch_consumes_only_the_requesting_context() {
         use crate::services::lifecycle::exit::{
             ActiveOperationsSummary, set_pending_app_exit_summary,

@@ -869,6 +869,12 @@ describe('remote-config.utils', () => {
 
     it('preserves profile names and links while retargeting runtime scopes and paths', () => {
       const settings = {
+        bisyncConfigs: {
+          TwoWay: {
+            app: { wizardSaveId: 'wizard-save-attempt', autoStart: true },
+            rclone: { path1: '/local', path2: 'app:photos' },
+          },
+        },
         syncConfigs: {
           app: {
             app: { runtimeRemoteProfile: 'app' },
@@ -883,6 +889,10 @@ describe('remote-config.utils', () => {
       };
       const original = structuredClone(settings);
       const cloned = retargetProfilesRemote(settings, 'app', 'new-drive');
+      expect(cloned.bisyncConfigs.TwoWay).toEqual({
+        app: { autoStart: true },
+        rclone: { path1: '/local', path2: 'new-drive:photos' },
+      });
       expect(cloned.syncConfigs.app.app).toEqual({ runtimeRemoteProfile: 'app' });
       expect(cloned.syncConfigs.app.rclone.srcFs).toEqual(['new-drive:photos', 'other:docs']);
       expect(cloned.syncConfigs.app.rclone.remotes).toEqual({

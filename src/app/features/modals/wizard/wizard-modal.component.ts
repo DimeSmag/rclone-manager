@@ -22,8 +22,8 @@ import { WizardDoneStepComponent } from './steps/done-step.component';
  */
 @Component({
   selector: 'app-wizard-modal',
-  hostDirectives: [EscapeCloseDirective],
   imports: [
+    EscapeCloseDirective,
     MatButtonModule,
     MatIconModule,
     MatProgressBarModule,
@@ -49,6 +49,7 @@ import { WizardDoneStepComponent } from './steps/done-step.component';
 })
 export class WizardModalComponent implements OnInit {
   protected readonly state = inject(WizardState);
+  protected readonly closeOnEscape = (): void => void this.state.close();
 
   /** The bar says how far along the questions are; it has nothing to say when the list is empty. */
   protected readonly showsProgress = computed(() => {

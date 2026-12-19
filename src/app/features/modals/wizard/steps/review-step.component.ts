@@ -8,6 +8,7 @@ import { PillDirective } from 'src/app/shared/directives/pill.directive';
 import { FormatEtaPipe } from 'src/app/shared/pipes/format-eta.pipe';
 import { FormatFileSizePipe } from 'src/app/shared/pipes/format-file-size.pipe';
 import { AlertBannerComponent } from 'src/app/shared/components/alert-banner/alert-banner.component';
+import { BisyncResyncModeComponent } from 'src/app/shared/components/bisync-resync-mode/bisync-resync-mode.component';
 import { CopyToClipboardDirective } from 'src/app/shared/directives/copy-to-clipboard.directive';
 import { FlowNode, WizardFlowDiagramComponent } from '../flow-diagram/flow-diagram.component';
 import { IconService } from 'src/app/services/ui/icon.service';
@@ -26,6 +27,7 @@ import { WizardState } from '../wizard.state';
     FormatEtaPipe,
     FormatFileSizePipe,
     AlertBannerComponent,
+    BisyncResyncModeComponent,
     CopyToClipboardDirective,
     WizardFlowDiagramComponent,
   ],

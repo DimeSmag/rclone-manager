@@ -14,7 +14,7 @@ export interface ParsedCLI {
   flags: ParsedCLIFlag[];
 }
 
-const FLAG_PATTERN = /^-{1,2}[a-zA-Z]/;
+const FLAG_PATTERN = /^(?:-{1,2}[a-zA-Z]|-1(?:=|$))/;
 
 export const SHORT_FLAG_ALIASES: Record<string, string> = {
   P: 'progress',
@@ -87,7 +87,7 @@ export function isFlagToken(token: string): boolean {
     return token.length > 2;
   }
   if (token.length === 2 && /[a-zA-Z0-9]/.test(token[1])) return true;
-  if (token === '-vv' || token === '-vvv') return true;
+  if (token === '-vv' || token === '-vvv' || token.startsWith('-1=')) return true;
   return false;
 }
 
@@ -217,13 +217,14 @@ export function parseCLI(cliString: string, existingBools: Set<string>): ParsedC
         const isShortFlag = !rawKey.startsWith('--') && cleanKey.length === 1;
         const isKnownBool =
           isShortFlag ||
+          lowerKey === 'resync' ||
           existingBools.has(lowerKey) ||
           existingBools.has(lowerKey.replace(/-/g, '_')) ||
           existingBools.has(lowerKey.replace(/_/g, '-')) ||
           lowerKey.startsWith('no-');
 
         const nextToken = tokens[i + 1];
-        if (nextToken && !isFlagToken(nextToken) && !isKnownBool) {
+        if (nextToken && !isKnownBool && (!isFlagToken(nextToken) || /^-\d+$/.test(nextToken))) {
           rawValue = nextToken;
           i++;
           originalToken = `${rawKey} ${rawValue}`;

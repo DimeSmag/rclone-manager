@@ -16,6 +16,7 @@ describe('BackendService resource loading', () => {
   const localBackend: BackendInfo = {
     name: 'Local',
     isLocal: true,
+    connectionRevision: 'revision',
     isInProcess: false,
     isAuthGenerated: false,
     host: '127.0.0.1',
@@ -68,6 +69,7 @@ describe('BackendService resource loading', () => {
     const backend: BackendInfo = {
       name: 'NAS & 旅行',
       isLocal: false,
+      connectionRevision: 'revision',
       isInProcess: false,
       isAuthGenerated: false,
       host: '127.0.0.1',

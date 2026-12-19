@@ -213,12 +213,15 @@ async fn spawn_auto_start_profiles(
         }
         started += 1;
         let params = ProfileParams {
+            resync: None,
             remote_name: remote_name.to_string(),
             profile_name: profile_name.clone(),
             backend_name: Some(backend_name.to_string()),
             source: Some(Origin::Startup),
             no_cache: Some(false),
             scoped_targets: None,
+            wizard_execute_id: None,
+            profile_snapshot_id: None,
             execute_id: None,
         };
         let delay = config.app.auto_start_delay.unwrap_or(0);

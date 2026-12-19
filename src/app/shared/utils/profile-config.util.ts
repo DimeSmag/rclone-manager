@@ -86,3 +86,45 @@ export function extractProfileDest(rclone: Record<string, unknown> | null | unde
   if (!rclone || typeof rclone !== 'object') return undefined;
   return rclone['mountPoint'] ?? rclone['dstFs'] ?? rclone['path2'] ?? rclone['dest'];
 }
+
+const BISYNC_SOURCE_KEYS = ['source', 'srcFs', 'path1', 'fs', 'url'] as const;
+const BISYNC_DEST_KEYS = ['dest', 'dstFs', 'path2', 'mountPoint'] as const;
+
+function pathsAt(rclone: Record<string, unknown>, key: string): string[] {
+  const value = rclone[key];
+  if (typeof value === 'string') return value ? [value] : [];
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  }
+  return [];
+}
+
+/**
+ * Extracts a single-source bisync `(path1, path2)` pair using the same key precedence
+ * and string/array path rules as backend `source_paths` / `dest_path`.
+ */
+export function extractBisyncPaths(
+  rclone: Record<string, unknown> | null | undefined
+): { path1: string; path2: string } | null {
+  if (!rclone || typeof rclone !== 'object') return null;
+  let sources: string[] = [];
+  for (const key of BISYNC_SOURCE_KEYS) {
+    const found = pathsAt(rclone, key);
+    if (found.length > 0) {
+      sources = found;
+      break;
+    }
+  }
+  if (sources.length !== 1 || !sources[0].trim()) return null;
+
+  let dest: string | undefined;
+  for (const key of BISYNC_DEST_KEYS) {
+    const found = pathsAt(rclone, key);
+    if (found.length > 0) {
+      dest = found[0];
+      break;
+    }
+  }
+  if (!dest || !dest.trim()) return null;
+  return { path1: sources[0], path2: dest };
+}

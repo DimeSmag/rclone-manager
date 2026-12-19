@@ -12,7 +12,7 @@ use crate::utils::json_helpers::{
 };
 use crate::utils::json_helpers::{interpolate_shell_commands, interpolate_value};
 use crate::utils::types::remotes::helper_config_keys;
-use crate::utils::types::remotes::{OperationType, ProfileConfig};
+use crate::utils::types::remotes::{OperationType, ProfileConfig, RemoteSettings};
 use crate::utils::types::state::RcloneState;
 
 /// Credential-related key fragments that are always masked in operation logs.
@@ -108,6 +108,16 @@ pub async fn resolve_profile_settings(
             "backendErrors.backup.vssOperationUnsupported"
         ));
     }
+    let params = parse_remote_profile_config(config, &settings, remote_name, operation)?;
+    Ok(ResolvedProfile { backend, params })
+}
+
+pub(crate) fn parse_remote_profile_config(
+    config: &ProfileConfig,
+    settings: &RemoteSettings,
+    remote_name: &str,
+    operation: OperationType,
+) -> Result<CommonConfigParams, String> {
     // Only provider-defined option collections cross the dynamic JSON boundary.
     let options = json!({
         "name": remote_name,
@@ -116,8 +126,13 @@ pub async fn resolve_profile_settings(
         "backendConfigs": settings.backend_configs,
         "runtimeRemoteConfigs": settings.runtime_remote_configs,
     });
-    let params = parse_profile_config(config, &options)?;
-    Ok(ResolvedProfile { backend, params })
+    if operation == OperationType::Bisync {
+        let mut config = config.clone();
+        crate::utils::json_helpers::normalize_bisync_config(&mut config.rclone);
+        parse_profile_config(&config, &options)
+    } else {
+        parse_profile_config(config, &options)
+    }
 }
 
 /// Determines if the given fs path is a directory using operations/stat.
@@ -208,6 +223,7 @@ pub struct CommonConfigParams {
     pub use_vss: bool,
     pub source: Vec<String>,
     pub dest: String,
+    pub(crate) unexpanded_paths: (Vec<String>, Option<String>),
     pub rclone_config: Value,
     pub vfs_options: Option<HashMap<String, Value>>,
     pub filter_options: Option<HashMap<String, Value>>,
@@ -372,7 +388,10 @@ impl RclonePayloadBuilder {
                 continue;
             }
             let norm_k = crate::utils::json_helpers::normalize_option_key(k);
-            if crate::utils::json_helpers::is_flat_option_key(k) {
+            if crate::utils::json_helpers::is_path_key(&norm_k) {
+                continue;
+            }
+            if crate::utils::json_helpers::is_flat_option_key(&norm_k) {
                 self.body.insert(norm_k.into_owned(), v.clone());
             } else {
                 nested_map.insert(k.clone(), v.clone());
@@ -643,6 +662,11 @@ pub(crate) fn parse_profile_config(
     {
         *reference = interpolate_shell_commands(reference).into_owned();
     }
+    let unexpanded = flatten_rclone_config(&profile.rclone);
+    let unexpanded_paths = (
+        crate::utils::types::remotes::source_paths(&unexpanded),
+        crate::utils::types::remotes::dest_path(&unexpanded),
+    );
     let rclone = interpolate_value(&profile.rclone);
     let rclone_config = flatten_rclone_config(&rclone);
 
@@ -660,6 +684,7 @@ pub(crate) fn parse_profile_config(
         use_vss: app.use_vss,
         source,
         dest,
+        unexpanded_paths,
         rclone_config,
         vfs_options: resolve_profile_options(
             settings,
@@ -1417,6 +1442,7 @@ mod tests {
             OperationType::Cryptcheck,
         ] {
             let body = GenericTransferParams {
+                resync: None,
                 source: common.source[0].clone(),
                 dest: common.dest.clone(),
                 rclone_config: common.rclone_config.clone(),

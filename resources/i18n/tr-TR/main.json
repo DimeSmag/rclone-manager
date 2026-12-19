@@ -2166,7 +2166,6 @@
       "dryRun": "Simülasyon",
       "dryRunActive": "Simülasyon etkin - hiçbir değişiklik yapılmayacak",
       "resync": "Yeniden Senkronize Et",
-      "resyncActive": "Yeniden senkronizasyon etkin - tam yeniden senkronizasyon gerçekleştiriliyor",
       "remoteSettings": "Uzak Bağlantı Ayarları",
       "indexSettings": "Dizin Listeleri Ayarları",
       "index": "Dizin Listeleri",
@@ -3014,6 +3013,8 @@
       "remoteLabel": "Hangi bulut?",
       "recommended": "Önerilen",
       "applyFailed": "Kurulamadı. Klasörleri kontrol edip tekrar dene.",
+      "saveUnconfirmed": "Bu ayarların kaydedildiği doğrulanamadı. Değişiklik yapmadan önce yeniden dene.",
+      "saveRecoveryUnavailable": "Arka uç bağlantısı değiştiği için ayarların kaydedildiği doğrulanamadı. Sihirbazı kapat ve yapılandırmanın zaten mevcut olup olmadığını kontrol et.",
       "hello": {
         "created": "{{remote}} hazır! Onunla ne yapmak istersin?",
         "default": "Bulutunla ne yapmak istersin?",
@@ -3098,7 +3099,7 @@
         },
         "where": {
           "stream": "Bu klasör bir kapı gibi: dosyaların bulutta kalır, burada görünür ve sen açınca iner. Boş bir klasör seç. Buraya koyduğun her şey buluta da kaydedilir.",
-          "twoWay": "Zaten kullandığın bir klasörü seçebilirsin. İlk çalışmada bulutla karşılaştırılıp birleştirilir, hiçbir şey silinmez. Sonrasında bir tarafta yaptığın değişiklik, bir dosyayı silmek de dahil, diğer tarafa da geçer.",
+          "twoWay": "Zaten kullandığın bir klasörü seçebilirsin. İlk çalıştırmada dosya listeleri bir defalık yeniden senkronizasyonla oluşturulur. Sonraki çalıştırmalarda silmeler de dahil olmak üzere değişiklikler iki yöne aktarılır.",
           "mirror": "Bulut klasörü senin klasörünün birebir kopyası olacak. İçinde senin klasöründe olmayan dosyalar varsa silinir. En güvenlisi yeni veya boş bir bulut klasörü seçmek.",
           "streamWindows": "Bulut, Dosya Gezgini'nde bir USB bellek gibi bir sürücü olarak görünür. Dosyaların bulutta kalır ve açtığında indirilir. İstersen bunun yerine bir klasör de seçebilirsin. İçine koyduğun her şey buluta da kaydedilir."
         }
@@ -3199,7 +3200,7 @@
         "heading": "Şöyle olacak",
         "advanced": "Tam düzenleyicide aç",
         "start": "Kur ve başlat",
-        "firstRun": "İlk çalıştırma iki tarafı karşılaştırıp birleştirir. Biraz sürebilir ve hiçbir şey silinmez.",
+        "firstRun": "İlk çalıştırma dosya listelerini oluşturmak için bir defalık yeniden senkronizasyon yapar. Yerel klasör Yol 1, bulut ise Yol 2’dir.",
         "startOnLogin": "Bilgisayar açılınca bu uygulamayı da başlat",
         "mountPlugin": {
           "title": "Bir şey daha gerekiyor",
@@ -3264,7 +3265,7 @@
         "downloadLocalChange": "Buluttaki hiçbir şey değiştirilmez.",
         "twoWayChange": "Bir taraftaki değişiklik diğerine kopyalanır.",
         "twoWayDelete": "Bir tarafta silinen dosya diğerinde de silinir.",
-        "twoWayConflict": "Bir dosya iki tarafta da değişirse iki sürüm de saklanır.",
+        "twoWayConflict": "Kurulumdan sonra, bir dosya iki tarafta da değişirse normal çift yönlü senkronizasyon varsayılan çakışma ilkesine göre iki sürümü de saklar.",
         "migrateCopy": "Her dosya yeni buluta kopyalanır.",
         "migrateKeep": "Eski bulut olduğu gibi kalır.",
         "migrateMove": "Dosyalar kopyalanınca eski buluttan silinir.",
@@ -3288,6 +3289,8 @@
       "preview": {
         "title": "Önce ne olacağını gör",
         "description": "Deneme çalıştırması iki tarafı karşılaştırır ve kopyalayacağı, değiştireceği ya da sileceği her dosyayı listeler. Hiçbir dosya değişmez.",
+        "bisyncMissingLocal": "Yerel klasör henüz yok, bu yüzden klasörü oluşturmadan deneme çalıştırması başlatılamaz. Yine de kurabilirsin; başlattığında klasör oluşturulur.",
+        "bisyncLocalUnavailable": "Deneme çalıştırması için mevcut bir yerel klasör gerekir. Klasör yolunu ve erişim izinlerini kontrol et.",
         "run": "Neyin değişeceğini göster",
         "running": "Dosyalar karşılaştırılıyor…",
         "checked": {
@@ -3342,8 +3345,8 @@
         "title": "Hazır!",
         "stream": "Bulutun artık {{path}} klasöründe.",
         "streamSaf": "Bulutun artık Dosyalar uygulamasında.",
-        "twoWayReady": "İlk eşitleme bitti. Artık iki taraf hep aynı kalacak.",
-        "twoWayFailed": "Kurulum tamam, ancak ilk eşitleme bitmedi.",
+        "twoWayReady": "İlk senkronizasyon tamamlandı. Sonraki çalıştırmalarda normal çift yönlü senkronizasyon yapılacak.",
+        "twoWayFailed": "Kurulum kaydedildi. Sonuç belli değilse işin durumunu kontrol et. Dosya listelerini yeniden oluşturmak gerekirse kayıtlı kurulumda “Yeniden Senkronize Et” eylemini kullan.",
         "started": "Başladı. İlerlemesini uygulamada takip edebilirsin.",
         "checkStarted": "Kontrol başladı. Bittiğinde hangi dosyaların farklı olduğunu görebilirsin.",
         "findIt": "Sonra Flow › Hızlı Çalıştırmalar altında “{{name}}” adıyla bulabilirsin.",
@@ -3428,6 +3431,26 @@
         "title": "Bu kurulum kaldırılsın mı?",
         "remove": "Kaldır"
       }
+    },
+    "bisyncResync": {
+      "path1": "Yol 1",
+      "path2": "Yol 2",
+      "dryRun": "Simülasyon. Dosyalar değişmeden kalacak.",
+      "liveRun": "Gerçek çalıştırma. Dosyalar değişebilir.",
+      "mode": "Saklanacak sürüm",
+      "warning": "Yeniden senkronizasyon mevcut dosya sürümlerinin üzerine yazabilir ve çift yönlü senkronizasyonun normal çakışma çözümünü atlar.",
+      "help": "Bu seçim yalnızca bu çalıştırma için geçerlidir. rclone, seçilen modda değiştirilme zamanını veya boyutu karşılaştıramazsa Yol 1’i tercih eder.",
+      "modes": {
+        "path1": "Yol 1",
+        "path2": "Yol 2",
+        "newer": "Daha yeni sürüm",
+        "older": "Daha eski sürüm",
+        "larger": "Daha büyük dosya",
+        "smaller": "Daha küçük dosya"
+      },
+      "previewCancelling": "Simülasyon durduruluyor…",
+      "previewCancelFailed": "Simülasyonun durduğu doğrulanamadı. İşin durumunu kontrol et.",
+      "previewCleanupFailed": "Geçici önizleme silinemedi. Sihirbazda silmeyi yeniden dene."
     }
   },
   "nautilus": {
@@ -4166,9 +4189,10 @@
       "sourceOverlapsDestination": "{{source}} kaynağı ile {{destination}} hedefi çakışıyor: biri diğerinin içinde. Hiçbir kaynakla çakışmayan bir hedef seçin.",
       "overlappingRemotes": "Kaynak ile hedef çakışıyor: biri diğerinin içinde. Kaynağın dışında bir hedef seçin ya da hedefi bir filtre kuralıyla hariç tutun.",
       "backupDirOverlaps": "“Yedek Dizini” kaynağın veya hedefin içinde olamaz, onları da içeremez.",
-      "bisyncAborted": "Bisync bir hatadan sonra durdu ve sonraki çalıştırmalar genellikle aynı şekilde durur. Devam etmek için “Yeniden Senkronizasyon” açıkken bir kez çalıştırın. Sonraki çalıştırmaların kendiliğinden toparlanması için “Esnek (Resilient)” ve “Kurtar” seçeneklerini açın.",
+      "bisyncAborted": "Çift yönlü senkronizasyon bir hata nedeniyle durdu. İki yolu da kontrol et. Dosya listelerini yeniden oluşturman gerekirse bir kez “Yeniden Senkronize Et” eylemini kullan.",
       "bisyncWorkdirUnavailable": "Bisync için varsayılan çalışma dizini Android’de kullanılamıyor.",
-      "bisyncWorkdirCreateFailed": "Android’de Bisync için varsayılan çalışma dizini oluşturulamadı."
+      "bisyncWorkdirCreateFailed": "Android’de Bisync için varsayılan çalışma dizini oluşturulamadı.",
+      "bisyncTargetChanged": "Arka uç bağlantısı, yollar veya simülasyon ayarı değişti. Geçerli ayarları kontrol et ve yeniden onayla."
     },
     "serve": {
       "remoteEmpty": "Uzak bağlantı adı boş olamaz",
@@ -4296,6 +4320,7 @@
       "profileNotRunning": "{{remote}} üzerinde '{{profile}}' profili için etkin bir {{jobType}} işi bulunamadı",
       "stopped": "İş durduruldu",
       "failed": "İş başarısız oldu",
+      "startUnconfirmed": "İşin rclone tarafından başlatılıp başlatılmadığı doğrulanamadı.",
       "lost": "Rclone bu işi artık tanımıyor. İş bittikten sonra süresi doldu veya motor yeniden başlatıldı; bu yüzden sonucu alınamıyor.",
       "notRetryable": "Bu iş yeniden çalıştırılamaz: yalnızca uygulama açıldıktan sonra başlatılmış, başarısız olan ya da durdurulan bir iş yeniden çalıştırılabilir."
     },

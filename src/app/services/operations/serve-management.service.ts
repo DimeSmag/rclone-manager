@@ -154,10 +154,10 @@ export class ServeManagementService extends TauriBaseService {
   /**
    * Stop a specific serve instance
    */
-  async stopServe(serverId: string, remoteName: string): Promise<void> {
+  async stopServe(serverId: string, remoteName: string, backendName?: string): Promise<void> {
     await this.invokeWithNotification(
       'stop_serve',
-      { serverId, remoteName },
+      { serverId, remoteName, ...(backendName !== undefined ? { backendName } : {}) },
       {
         successKey: 'serve.successStop',
         successParams: { id: serverId },

@@ -217,10 +217,10 @@
           <app-operation-control
             [config]="opConfig"
             [dryRun]="isDryRun()"
-            [resync]="isResync()"
+            [canResync]="resyncTarget() !== null"
             [reports]="activeReports()"
             (toggleDryRun)="toggleDryRun()"
-            (toggleResync)="toggleResync()"
+            (resyncRequested)="confirmResync()"
             (toggleFileReport)="toggleFileReport()"
             (toggleReport)="toggleReport($event)"
             (startJob)="

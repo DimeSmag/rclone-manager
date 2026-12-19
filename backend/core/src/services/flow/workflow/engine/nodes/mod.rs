@@ -405,6 +405,7 @@ mod tests {
         assert_eq!(copyurl_dest_resolved, "backup-drive:incoming");
 
         let copyurl_body = crate::rclone::commands::sync::GenericTransferParams {
+            resync: None,
             source: copyurl_common.source[0].clone(),
             dest: copyurl_dest_resolved,
             rclone_config: copyurl_common.rclone_config.clone(),

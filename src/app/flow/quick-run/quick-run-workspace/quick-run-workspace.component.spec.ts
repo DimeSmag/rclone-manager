@@ -28,6 +28,7 @@ describe('QuickRunWorkspaceComponent', () => {
     duplicate: vi.fn(),
     remove: vi.fn(),
     save: vi.fn().mockResolvedValue(undefined),
+    start: vi.fn(),
   };
 
   const activeRemotesSignal = signal<Remote[]>([{ name: 'gdrive', type: 'drive' } as Remote]);
@@ -110,6 +111,43 @@ describe('QuickRunWorkspaceComponent', () => {
 
   it('should create the component', () => {
     expect(component).toBeTruthy();
+  });
+
+  it('only forwards resync for the confirmed and still selected Quick Run', () => {
+    const resync = {
+      backendName: 'Local',
+      backendRevision: 'revision',
+      path1: '/a',
+      path2: 'drive:a',
+      dryRun: false,
+    };
+    const event = {
+      type: 'bisync',
+      remoteName: 'drive',
+      profileName: 'Daily',
+      quickRunId: 'qr-a',
+      resync,
+    } as const;
+    const quickRun: QuickRun = {
+      id: 'qr-a',
+      name: 'Daily',
+      operationType: 'bisync',
+      remoteName: 'drive',
+      config: { app: {}, rclone: {} },
+    };
+    selectedQuickRunSignal.set(quickRun);
+    component.startQuickRun('qr-a', { ...event, quickRunId: 'qr-b' });
+    selectedQuickRunSignal.set({ ...quickRun, id: 'qr-b' });
+    component.startQuickRun('qr-a', event);
+    expect(mockQuickRunService.start).not.toHaveBeenCalled();
+
+    selectedQuickRunSignal.set(quickRun);
+    component.startQuickRun('qr-a', event);
+    component.startQuickRun('qr-a');
+    expect(mockQuickRunService.start.mock.calls).toEqual([
+      ['qr-a', resync],
+      ['qr-a', undefined],
+    ]);
   });
 
   describe('getTargetRemote', () => {

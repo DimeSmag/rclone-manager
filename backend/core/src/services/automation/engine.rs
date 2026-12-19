@@ -531,12 +531,15 @@ async fn run_profile(
     if !transfer_type.is_transfer() {
         drop(selection.take());
         let params = ProfileParams {
+            resync: None,
             remote_name: automation.remote_name.clone(),
             profile_name: automation.profile_name.clone(),
             backend_name: Some(automation.backend_name.clone()),
             source: Some(Origin::Automation),
             no_cache: None,
             scoped_targets: None,
+            wizard_execute_id: None,
+            profile_snapshot_id: None,
             execute_id: None,
         };
         if transfer_type == OperationType::Mount {
@@ -566,6 +569,7 @@ async fn run_profile(
         _ => None,
     };
     let params = ProfileParams {
+        resync: None,
         remote_name: automation.remote_name.clone(),
         profile_name: automation.profile_name.clone(),
         backend_name: Some(automation.backend_name.clone()),
@@ -573,6 +577,8 @@ async fn run_profile(
         no_cache: None,
         scoped_targets,
         execute_id: Some(execution_id.to_owned()),
+        wizard_execute_id: None,
+        profile_snapshot_id: None,
     };
 
     let settings = app.state::<AppSettingsManager>();

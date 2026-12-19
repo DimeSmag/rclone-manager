@@ -1,15 +1,17 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { of, Subject, Observable, filter } from 'rxjs';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { QuickRunService } from './quick-run.service';
-import { QuickRun, QuickRunInput, SettingsChangeEvent } from '@app/types';
+import { BISYNC_TARGET_CHANGED, QuickRun, QuickRunInput, SettingsChangeEvent } from '@app/types';
 import { NotificationService } from '../ui/notification.service';
 import { ModalService } from '../ui/modal.service';
 import { JobManagementService } from '../operations/job-management.service';
 import { MountManagementService } from '../operations/mount-management.service';
 import { ServeManagementService } from '../operations/serve-management.service';
 import { EventListenersService } from '../infrastructure/system/event-listeners.service';
+import { BackendService } from '../infrastructure/system/backend.service';
 import { TranslateService } from '@ngx-translate/core';
 import { BackendTranslationService } from '../i18n/backend-translation.service';
 import { ApiClientService } from '../infrastructure/platform/api-client.service';
@@ -20,6 +22,8 @@ describe('QuickRunService', () => {
   let invokeSpy: ReturnType<typeof vi.fn>;
   let systemSettingsChanged$: Subject<SettingsChangeEvent>;
   let backendSwitched$: Subject<string>;
+  const revision = signal('revision');
+  const loadBackends = vi.fn(async () => revision.set('new-revision'));
   let notificationSpy: {
     showSuccess: ReturnType<typeof vi.fn>;
     showError: ReturnType<typeof vi.fn>;
@@ -42,6 +46,8 @@ describe('QuickRunService', () => {
   beforeEach(() => {
     systemSettingsChanged$ = new Subject<SettingsChangeEvent>();
     backendSwitched$ = new Subject<string>();
+    revision.set('revision');
+    loadBackends.mockClear();
     notificationSpy = {
       showSuccess: vi.fn(),
       showError: vi.fn(),
@@ -56,6 +62,7 @@ describe('QuickRunService', () => {
         QuickRunService,
         { provide: NotificationService, useValue: notificationSpy },
         { provide: ModalService, useValue: modalSpy },
+        { provide: BackendService, useValue: { loadBackends, activeConnectionRevision: revision } },
         {
           provide: EventListenersService,
           useValue: {
@@ -68,7 +75,7 @@ describe('QuickRunService', () => {
         },
         {
           provide: JobManagementService,
-          useValue: { jobs: signal([]), refreshJobs: vi.fn() },
+          useValue: { jobs: signal([]), refreshJobs: vi.fn().mockResolvedValue([]) },
         },
         {
           provide: MountManagementService,
@@ -252,6 +259,24 @@ describe('QuickRunService', () => {
       expect(notificationSpy.showError).toHaveBeenCalled();
     });
 
+    it('returns a saved record and reports a separate automation error', async () => {
+      const { id, ...input } = mockQuickRun;
+      const automationError = 'backendErrors.automation.executionFailed';
+      invokeSpy.mockResolvedValue({ ...mockQuickRun, automationError });
+
+      await expect(service.save(input, 'NAS', true)).resolves.toMatchObject({
+        id,
+        automationError,
+      });
+      expect(invokeSpy).toHaveBeenCalledWith('create_quick_run', {
+        quickRun: input,
+        backendName: 'NAS',
+        reportAutomationError: true,
+      });
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
+      expect(notificationSpy.showError).toHaveBeenCalledOnce();
+    });
+
     it('remove should delete quick run from backend and store', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
@@ -261,6 +286,36 @@ describe('QuickRunService', () => {
 
       expect(invokeSpy).toHaveBeenCalledWith('delete_quick_run', { quickRunId: 'qr-1' });
       expect(service.quickRuns()).toEqual([]);
+    });
+
+    it('rethrows a lost preview save response while returning null on confirmed rejection', async () => {
+      const { id: _id, ...input } = mockQuickRun;
+      const preview = { backendName: 'Local', executeId: 'preview-1' };
+      const rejected = new Error('Preview rejected', {
+        cause: new HttpErrorResponse({
+          status: 500,
+          error: { success: false, error: 'Preview rejected' },
+        }),
+      });
+      invokeSpy.mockRejectedValueOnce(rejected);
+      await expect(service.save(input, 'Local', true, preview)).resolves.toBeNull();
+
+      const lost = new Error('Cannot reach the API server.', {
+        cause: new HttpErrorResponse({ status: 0 }),
+      });
+      invokeSpy.mockRejectedValueOnce(lost);
+      await expect(service.save(input, 'Local', true, preview)).rejects.toBe(lost);
+
+      invokeSpy.mockResolvedValueOnce([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockResolvedValueOnce(null);
+      await expect(service.remove('', 'Local', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenLastCalledWith('delete_quick_run', {
+        quickRunId: '',
+        backendName: 'Local',
+        preview,
+      });
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
     });
 
     it('duplicate should open editor modal with unique -1 name and cloned config', async () => {
@@ -333,6 +388,146 @@ describe('QuickRunService', () => {
       expect(service.actionInProgress()['qr-1']).toBeUndefined();
     });
 
+    it('can stop the exact preview job while the jobs cache refresh is stalled', async () => {
+      invokeSpy.mockResolvedValue([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockResolvedValue({ jobId: 42, executeId: 'exec-1' });
+      const refreshJobs = vi.mocked(TestBed.inject(JobManagementService).refreshJobs);
+      refreshJobs.mockReturnValue(new Promise(() => undefined));
+      const resync = {
+        backendName: 'Local',
+        backendRevision: 'revision',
+        path1: '/a',
+        path2: 'drive:a',
+        mode: 'path2',
+        dryRun: true,
+      } as const;
+
+      const preview = { backendName: 'Local', executeId: 'exec-1' };
+      await expect(service.start('qr-1', resync, preview)).resolves.toMatchObject({ jobId: 42 });
+      expect(invokeSpy).toHaveBeenCalledWith('start_quick_run', {
+        quickRunId: 'qr-1',
+        resync,
+        preview,
+      });
+      await expect(
+        service.stop('qr-1', { ...preview, jobId: 42, waitForCompletion: true })
+      ).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('stop_quick_run', {
+        quickRunId: 'qr-1',
+        backendName: 'Local',
+        jobId: 42,
+        executeId: 'exec-1',
+        waitForCompletion: true,
+      });
+      expect(refreshJobs).toHaveBeenCalledTimes(2);
+    });
+
+    it('distinguishes rejection from a lost response at either hop and confirms recovery', async () => {
+      const preview = { backendName: 'Local', executeId: 'exec-1' };
+      invokeSpy.mockResolvedValue([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockRejectedValueOnce(
+        new Error('Preview rejected', {
+          cause: new HttpErrorResponse({
+            status: 500,
+            error: { success: false, error: 'Preview rejected' },
+          }),
+        })
+      );
+      await expect(service.start('qr-1', undefined, preview)).resolves.toBeNull();
+
+      const appUnreachable = new Error('Cannot reach the API server.', {
+        cause: new HttpErrorResponse({ status: 0 }),
+      });
+      const rcloneUnconfirmed = new Error('backendErrors.job.startUnconfirmed', {
+        cause: new HttpErrorResponse({
+          status: 500,
+          error: { success: false, error: 'backendErrors.job.startUnconfirmed' },
+        }),
+      });
+      for (const error of [appUnreachable, rcloneUnconfirmed]) {
+        invokeSpy.mockRejectedValueOnce(error);
+        await expect(service.start('qr-1', undefined, preview)).rejects.toBe(error);
+        expect(invokeSpy).toHaveBeenLastCalledWith('start_quick_run', {
+          quickRunId: 'qr-1',
+          preview,
+        });
+        expect(service.quickRuns()).toEqual([mockQuickRun]);
+      }
+
+      invokeSpy.mockRejectedValueOnce(appUnreachable);
+      await expect(service.recoverPreview('qr-1', preview)).resolves.toBe(false);
+      expect(service.quickRuns()).toEqual([mockQuickRun]);
+
+      invokeSpy.mockResolvedValueOnce(null).mockResolvedValueOnce([]);
+      await expect(service.recoverPreview('qr-1', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('recover_quick_run_preview', {
+        quickRunId: 'qr-1',
+        preview,
+      });
+      await vi.waitFor(() => expect(service.quickRuns()).toEqual([]));
+    });
+
+    it('confirms preview recovery while the Quick Run list refresh is stalled', async () => {
+      await service.refresh();
+      invokeSpy
+        .mockClear()
+        .mockImplementation((command: string) =>
+          command === 'list_quick_runs' ? new Promise(() => undefined) : Promise.resolve(null)
+        );
+      const preview = { backendName: 'Local', executeId: 'preview-exec' };
+
+      await expect(service.recoverPreview('preview-run', preview)).resolves.toBe(true);
+      expect(invokeSpy).toHaveBeenCalledWith('recover_quick_run_preview', {
+        quickRunId: 'preview-run',
+        preview,
+      });
+      expect(invokeSpy).toHaveBeenCalledWith('list_quick_runs');
+    });
+
+    it('refreshes the connection and Quick Runs on rejection and waits for a new confirmation', async () => {
+      invokeSpy.mockResolvedValueOnce([mockQuickRun]);
+      await service.refresh();
+      invokeSpy.mockClear();
+      const updated = { ...mockQuickRun, name: 'Updated run' };
+      invokeSpy
+        .mockRejectedValueOnce(new Error(BISYNC_TARGET_CHANGED))
+        .mockResolvedValueOnce([updated]);
+      const backend = TestBed.inject(BackendService);
+      const confirm = (): ReturnType<QuickRunService['start']> =>
+        service.start('qr-1', {
+          backendName: 'Local',
+          backendRevision: backend.activeConnectionRevision() ?? '',
+          path1: '/a',
+          path2: 'drive:a',
+          dryRun: false,
+        });
+      await expect(confirm()).resolves.toBeNull();
+      expect(service.quickRuns()).toEqual([updated]);
+      expect(loadBackends).toHaveBeenCalledOnce();
+      expect(invokeSpy).toHaveBeenLastCalledWith('list_quick_runs');
+      expect(
+        invokeSpy.mock.calls.filter(([command]) => command === 'start_quick_run')
+      ).toHaveLength(1);
+
+      await confirm();
+      const starts = invokeSpy.mock.calls.filter(([command]) => command === 'start_quick_run');
+      expect(starts).toHaveLength(2);
+      expect(starts[1]?.[1]?.resync.backendRevision).toBe('new-revision');
+    });
+
+    it('leaves an exact stop failure for the wizard to report', async () => {
+      const notifications = TestBed.inject(NotificationService);
+      invokeSpy.mockRejectedValue(new Error('Could not stop'));
+      await expect(
+        service.stop('qr-1', { backendName: 'Local', jobId: 42, executeId: 'exec-1' })
+      ).resolves.toBe(false);
+      expect(notifications.showError).not.toHaveBeenCalled();
+      await service.stop('qr-1');
+      expect(notifications.showError).toHaveBeenCalledTimes(1);
+    });
+
     it('start should track actionInProgress during execution', async () => {
       invokeSpy.mockResolvedValue([mockQuickRun]);
       await service.refresh();
@@ -376,6 +571,21 @@ describe('QuickRunService', () => {
       });
       expect(inFlightStateDuringExecution).toBe('stop');
       expect(service.actionInProgress()['qr-1']).toBeUndefined();
+    });
+
+    it('propagates a stop failure to Undo while preserving the normal Stop behavior', async () => {
+      const failure = new Error('stop failed');
+      invokeSpy.mockRejectedValue(failure);
+
+      await expect(service.stop('qr-1')).resolves.toBeUndefined();
+      await expect(
+        service.stop('qr-1', { backendName: 'Local', backendRevision: 'rev-1', throwOnError: true })
+      ).rejects.toBe(failure);
+      expect(invokeSpy).toHaveBeenLastCalledWith('stop_quick_run', {
+        quickRunId: 'qr-1',
+        backendName: 'Local',
+        backendRevision: 'rev-1',
+      });
     });
 
     it('start refreshes the job, mount and serve stores before the button is released', async () => {

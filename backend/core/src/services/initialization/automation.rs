@@ -96,6 +96,8 @@ impl AutostartTasks {
                                 quick_run,
                                 None,
                                 execution,
+                                None,
+                                None,
                             )
                             .await?;
                             // A serve is no job, so it is done once it runs.
@@ -265,6 +267,105 @@ mod tests {
 
         assert_eq!(backend.name, "Local");
         assert!(remotes.contains_key("drive"));
+    }
+
+    #[tokio::test]
+    async fn quick_run_startup_does_not_forward_saved_bisync_resync_flags() {
+        use crate::rclone::backend::{routing_transport::RoutingTransport, runtime::RuntimeInfo};
+        use crate::rclone::commands::sync::batch_tests::{read_rpc, respond};
+        use crate::services::settings::schema::AppSettings;
+        use crate::utils::types::state::{RcApiEngine, RcloneState};
+
+        let temp = tempfile::tempdir().unwrap();
+        let settings: AppSettingsManager =
+            rcman::SettingsManager::builder("quick-run-startup", "1")
+                .with_config_dir(temp.path())
+                .with_schema::<AppSettings>()
+                .with_sub_settings(rcman::SubSettingsConfig::new("remotes").with_profiles())
+                .with_sub_settings(rcman::SubSettingsConfig::singlefile("backend").with_profiles())
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("quick_runs").with_profiles(),
+                )
+                .with_sub_settings(
+                    rcman::SubSettingsConfig::singlefile("workflows").with_profiles(),
+                )
+                .build()
+                .unwrap();
+        let app = AppHandle::default();
+        app.manage(AutomationsCache::new());
+        app.manage(BackendManager::new());
+        app.manage(settings);
+        app.manage(RcloneState::new(
+            reqwest::Client::new(),
+            Arc::new(RoutingTransport::new(app.clone())),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = Backend::new_remote(
+            "Fixture",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let settings = app.state::<AppSettingsManager>();
+        let manager = app.state::<BackendManager>();
+        manager
+            .add(settings.inner(), backend, Default::default())
+            .await
+            .unwrap();
+        manager
+            .switch_to(settings.inner(), "Fixture")
+            .await
+            .unwrap();
+        manager
+            .set_runtime_info(
+                "Fixture",
+                RuntimeInfo {
+                    os: Some("linux".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let mut engine = RcApiEngine::default();
+        engine.mark_running();
+        app.manage(engine.phase_watch());
+
+        let mut preset = quick_run("startup-bisync", true);
+        preset.operation_type = OperationType::Bisync;
+        preset.config["rclone"] = json!({
+            "path1": "drive:folder", "path2": "/target", "resync": true, "resyncMode": "path2"
+        });
+        app.state::<AutomationsCache>()
+            .load_from_quick_runs(std::slice::from_ref(&preset), "Fixture")
+            .await
+            .unwrap();
+        let plan = AutostartTasks::prepare(
+            manager.get_active().await,
+            HashMap::new(),
+            settings.inner(),
+            &[preset],
+            &[],
+        )
+        .unwrap();
+        plan.start(&app);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (stream, path, _) = read_rpc(&listener).await;
+            assert_eq!(path, "/operations/stat");
+            respond(stream, "200 OK", json!({"item": {"IsDir": true}})).await;
+            let (stream, path, request) = read_rpc(&listener).await;
+            assert_eq!(path, "/job/batch");
+            let input = &request["inputs"][0];
+            assert_eq!(input["_path"], "sync/bisync");
+            assert!(input.get("resync").is_none());
+            assert!(input.get("resyncMode").is_none());
+            respond(
+                stream,
+                "500 Internal Server Error",
+                json!({"error": "batch captured"}),
+            )
+            .await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

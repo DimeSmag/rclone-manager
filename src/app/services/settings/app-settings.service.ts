@@ -11,6 +11,18 @@ import {
 import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
 import { EventListenersService } from '../infrastructure/system/event-listeners.service';
 
+interface WizardProfileCreate {
+  name: string;
+  saveId: string;
+  profileSnapshotId?: string;
+}
+
+interface WizardProfileSaveResult {
+  profileName: string;
+  automationError: string | null;
+  recovered: boolean;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -189,19 +201,45 @@ export class AppSettingsService extends TauriBaseService {
       });
   }
 
-  /**
-   * Save remote-specific settings
-   */
+  /** Saves the wizard profile and returns the current name for its save ID. */
+  saveRemoteSettings(
+    remoteName: string,
+    settings: Record<string, unknown>,
+    backendName: string | undefined,
+    reportAutomationError: boolean,
+    backendRevision: string | undefined,
+    wizardProfile: WizardProfileCreate
+  ): Promise<WizardProfileSaveResult>;
+  /** Saves remote sections and returns any post-save automation error. */
+  saveRemoteSettings(
+    remoteName: string,
+    settings: Record<string, unknown>,
+    backendName?: string,
+    reportAutomationError?: boolean,
+    backendRevision?: string
+  ): Promise<string | null>;
   async saveRemoteSettings(
     remoteName: string,
     settings: Record<string, unknown>,
-    backendName?: string
-  ): Promise<void> {
-    return this.invokeCommand('save_remote_settings', {
-      remoteName,
-      settings,
-      backendName: backendName ?? null,
-    });
+    backendName?: string,
+    reportAutomationError = false,
+    backendRevision?: string,
+    wizardProfile?: WizardProfileCreate
+  ): Promise<string | null | WizardProfileSaveResult> {
+    const result = await this.invokeCommand<string | null | WizardProfileSaveResult>(
+      'save_remote_settings',
+      {
+        remoteName,
+        settings,
+        backendName: backendName ?? null,
+        ...(reportAutomationError ? { reportAutomationError } : {}),
+        ...(backendRevision !== undefined ? { backendRevision } : {}),
+        ...(wizardProfile ? { wizardProfile } : {}),
+      }
+    );
+    const automationError = typeof result === 'string' ? result : result?.automationError;
+    if (automationError) this.notificationService.showError(automationError);
+    return result;
   }
 
   /**
@@ -213,8 +251,11 @@ export class AppSettingsService extends TauriBaseService {
    * facade loads them from here, and so does a flow that saves and then reads again: the facade's
    * copy may not have caught up with the save yet.
    */
-  async getRemoteSettings(): Promise<Record<string, Record<string, unknown>>> {
-    return this.invokeCommand('get_settings');
+  async getRemoteSettings(backendName?: string): Promise<Record<string, Record<string, unknown>>> {
+    return this.invokeCommand(
+      'get_settings',
+      backendName === undefined ? undefined : { backendName }
+    );
   }
 
   /**

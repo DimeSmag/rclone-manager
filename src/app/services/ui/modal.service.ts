@@ -165,15 +165,23 @@ class AsyncDialogRef<R = unknown> implements DialogRefLike<R> {
   }
 }
 
-class ChildWindowRef<R = unknown> {
-  constructor(private readonly windowLabel: string) {}
+export class ChildWindowRef<R = unknown> {
+  private unlistenClose?: () => void;
+  constructor(private readonly window: Pick<Window, 'label' | 'listen' | 'emit' | 'close'>) {}
+
+  async interceptNativeClose(): Promise<void> {
+    this.unlistenClose = await this.window.listen('tauri://close-requested', () => this.close());
+  }
 
   close(result?: R): void {
-    const win = getCurrentWindow();
-    win
-      .emit(`dialog-result-${this.windowLabel}`, result)
+    this.window
+      .emit(`dialog-result-${this.window.label}`, result)
       .catch(console.error)
-      .finally(() => win.close());
+      .then(async () => {
+        await this.unlistenClose?.();
+        await this.window.close();
+      })
+      .catch(console.error);
   }
 }
 
@@ -373,7 +381,7 @@ export class ModalService extends TauriBaseService {
       return;
     }
 
-    this._dialogComponent.set(await loader());
+    const component = await loader();
 
     let data: unknown = null;
     const raw = params.get('dialogData');
@@ -385,13 +393,16 @@ export class ModalService extends TauriBaseService {
       }
     }
 
+    const ref = new ChildWindowRef(getCurrentWindow());
+    if (dialogType === 'wizard') await ref.interceptNativeClose();
     this.dialogInjector = Injector.create({
       providers: [
         { provide: MAT_DIALOG_DATA, useValue: data },
-        { provide: MatDialogRef, useValue: new ChildWindowRef(getCurrentWindow().label) },
+        { provide: MatDialogRef, useValue: ref },
       ],
       parent: this.injector,
     });
+    this._dialogComponent.set(component);
   }
 
   private get standaloneEnabled(): boolean {

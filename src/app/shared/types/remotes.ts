@@ -114,6 +114,7 @@ export interface MountedRemote {
  */
 export interface OperationExecutionResult {
   executeId: string;
+  profileSnapshotId?: string;
   origin: Origin;
   operationType: PrimaryActionType;
   remoteName: string;

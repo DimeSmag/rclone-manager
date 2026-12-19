@@ -45,12 +45,6 @@
             <span>{{ 'dashboard.appDetail.dryRun' | translate }}</span>
           </span>
         }
-        @if (resync() && config().operationType === 'bisync') {
-          <span appPill tone="orange" [attr.title]="'dashboard.appDetail.resyncActive' | translate">
-            <mat-icon svgIcon="right-left" data-tone="orange"></mat-icon>
-            <span>{{ 'dashboard.appDetail.resync' | translate }}</span>
-          </span>
-        }
       </div>
     </mat-panel-title>
 
@@ -123,14 +117,22 @@
         </mat-slide-toggle>
 
         @if (config().operationType === 'bisync') {
-          <mat-slide-toggle
-            class="control"
-            [checked]="resync()"
-            (change)="toggleResync.emit()"
-            [disabled]="config().isActive || config().isLoading"
+          <button
+            type="button"
+            matButton="outlined"
+            data-tone="warn"
+            [disabled]="
+              config().isActive ||
+              config().isLoading ||
+              !config().profileName ||
+              !config().pathConfig.hasSource ||
+              !config().pathConfig.hasDestination ||
+              !canResync()
+            "
+            (click)="resyncRequested.emit()"
           >
             {{ 'dashboard.appDetail.resync' | translate }}
-          </mat-slide-toggle>
+          </button>
         }
       </div>
 

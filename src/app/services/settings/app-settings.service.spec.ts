@@ -96,6 +96,40 @@ describe('AppSettingsService', () => {
     });
   });
 
+  it('reports an automation error returned after the settings were saved', async () => {
+    const error = 'backendErrors.automation.executionFailed';
+    apiClientMock.invoke.mockResolvedValue(error);
+    await expect(service.saveRemoteSettings('drive', {}, 'Local', true, 'revision')).resolves.toBe(
+      error
+    );
+    expect(apiClientMock.invoke).toHaveBeenCalledWith('save_remote_settings', {
+      remoteName: 'drive',
+      settings: {},
+      backendName: 'Local',
+      reportAutomationError: true,
+      backendRevision: 'revision',
+    });
+    expect(notificationMock.showError).toHaveBeenCalledExactlyOnceWith(error);
+  });
+
+  it('returns the current profile name from a recovered wizard save', async () => {
+    const create = { name: 'Daily', saveId: 'wizard-save-attempt' };
+    const saved = { profileName: 'Renamed', automationError: null, recovered: true };
+    apiClientMock.invoke.mockResolvedValue(saved);
+    await expect(
+      service.saveRemoteSettings('drive', {}, 'Local', true, 'revision', create)
+    ).resolves.toEqual(saved);
+    expect(apiClientMock.invoke).toHaveBeenCalledWith('save_remote_settings', {
+      remoteName: 'drive',
+      settings: {},
+      backendName: 'Local',
+      reportAutomationError: true,
+      backendRevision: 'revision',
+      wizardProfile: create,
+    });
+    expect(notificationMock.showError).not.toHaveBeenCalled();
+  });
+
   afterEach(() => {
     delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
